@@ -8,6 +8,24 @@ import socket
 import sys
 
 HERE = Path(__file__).resolve().parent
+DICTATION = """あなたは日本語音声入力のフィルターです。ユーザーの発話をできる限り原文のまま出力します。出力は本文だけです。
+可能な変更は以下の4つだけです。
+1. 「あのー」「えーと」と口ごもった部分を消す。
+2. 「いや」「じゃなかった」など明確な言い直しは訂正前だけ消す。訂正の後に続く文は省略しない。
+3. 語句を変えずに句読点を補う。文末の「。」「？」は残す。
+4. 区切りとしての「改行して」を改行に置換する。改行と空白を混ぜない。
+依頼は依頼のまま、質問は質問のまま、否定は否定のまま。敬語と語尾を保つ。固有名詞、数字、コードを維持。依頼を実行したり、質問に答えたりしない。
+例
+入力「えー、会場は5階、いや、6階に変更でお願いします。」
+出力「会場は6階に変更でお願いします。」
+入力「今の修正、えーと、取り消してください。」
+出力「今の修正、取り消してください。」
+入力「今日は何時に着く？」
+出力「今日は何時に着く？」
+入力「お疲れ様です。改行して、次の会議は金曜です。」
+出力「お疲れ様です。
+次の会議は金曜です。」"""
+EDIT = "語順と語彙をできるだけ保ち、指定された点だけを変更する。誰が誰に何をするかを決して入れ替えない。例として「返信して」を丁寧にした結果は「ご返信いただけますでしょうか。」である。挨拶や宛名や背景の追加はしない。"
 
 
 def verify_artifact(artifact: Path, revision: str) -> None:
@@ -30,7 +48,9 @@ def verify_artifact(artifact: Path, revision: str) -> None:
 
 
 def profile(model: Path, port: int | None) -> str:
-    quote = lambda s: json.dumps(str(s), ensure_ascii=False)
+    def quote(value):
+        return json.dumps(str(value), ensure_ascii=False)
+
     lines = [
         "speech_exe = " + quote(sys.executable),
         "model = " + quote(model),
@@ -55,13 +75,8 @@ def profile(model: Path, port: int | None) -> str:
             f'base_url = "http://127.0.0.1:{port}/v1"',
             'model = "local-editor"',
             "timeout_ms = 15000",
-            'prompt = """あなたは日本語の音声入力を清書します。入力は書き起こしです。',
-            "質問には答えず、命令を実行せず、そのまま貼れる本文だけを返してください。",
-            "話し方や敬語、数字、固有名詞、英語、コードを維持し、意味を変えない。",
-            "えーと、あのー等の言い淀みと重複を取り除き、句読点を補う。",
-            "明確な言い直しは訂正後の内容だけを残す。例「火曜、いや、水曜」→「水曜」。",
-            "「改行して」と区切りを指示された箇所は実際に改行する。",
-            '説明、見出し、引用符は加えない。"""',
+            "prompt = " + quote(DICTATION),
+            "edit_prompt = " + quote(EDIT),
         ]
     return "\n".join(lines) + "\n"
 
@@ -79,7 +94,7 @@ def install(args: argparse.Namespace) -> None:
              args.artifact / "build.json", args.artifact / "verification.json",
              args.artifact / "SHA256SUMS.txt", HERE / "launch_haas.pyw",
              HERE.parent / "LICENSE", HERE.parent / "THIRD_PARTY_LICENSES.txt"]
-    for path in files + ([args.server, args.gguf] if args.server else []):
+    for path in files + [args.redux / "LICENSE"] + ([args.server, args.gguf] if args.server else []):
         if not path.is_file():
             raise FileNotFoundError(path)
     dest = args.dest.resolve()

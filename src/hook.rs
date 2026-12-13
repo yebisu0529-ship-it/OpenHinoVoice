@@ -72,7 +72,7 @@ const HOLD_TO_TALK: u32 = 1 << 24;
 static HOTKEY: AtomicU64 = AtomicU64::new(0x77);
 static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    static HOTKEY_KEYS: [Cell<Option<HotkeyDown>>; 256] = [const { Cell::new(None) }; 256];
+    static HOTKEY_KEYS: [Cell<Option<HotkeyDown>>; 256] = const { [const { Cell::new(None) }; 256] };
 }
 // A held Enter produces repeated WM_KEYDOWN messages. Only its first physical
 // press may advance Recording -> Recognizing or request raw text.
