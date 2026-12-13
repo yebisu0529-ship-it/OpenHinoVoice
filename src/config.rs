@@ -40,6 +40,8 @@ model = "haas-ja-v1.0:q4_k"
 # "LCtrl+RAlt" は左 Ctrl を先に押して右 Alt を 250ms 長押し。両方離して確定
 # "RAlt" は右 Alt 単独の 250ms 長押しで録音、離して確定
 hotkey = "F8"
+# Windows で Caps Lock を F24 に割り当てて使う場合は、hotkey = "F24" と hold_to_talk = true
+# F24 単独は 250ms 以上で録音開始、離して確定。短押しは無視する
 # 上記以外では、true にすると録音開始キーを 250ms 以上押して離すと確定する
 # 短押しは Enter で確定、Esc で取り消す
 hold_to_talk = false
@@ -81,6 +83,8 @@ edit_mode = true
 # 録音のあと、この分数の間は認識エンジンを残す(0、1、3、5、10、60)。
 # 続けて話すときの準備時間がなくなるが、その間はモデルぶんのメモリを使う
 keep_worker_minutes = 0
+# true にすると保持時間より優先し、時間経過で認識エンジンを解放しない
+keep_worker_resident = false
 
 [format]
 base_url = "https://opencode.ai/inference/go/openai/v1"
@@ -254,6 +258,8 @@ pub struct Config {
     /// モデルのぶんのメモリを使う。0 は残さない(今までどおり)
     #[serde(default)]
     pub keep_worker_minutes: u32,
+    #[serde(default)]
+    pub keep_worker_resident: bool,
     #[serde(default)]
     pub format: FormatConfig,
 }
@@ -681,6 +687,7 @@ pub const MOD_ALT: u8 = 2;
 pub const MOD_SHIFT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
 pub const VK_CAPS_LOCK: u32 = 0x14;
+pub const VK_F24: u32 = 0x87;
 pub const VK_RIGHT_SHIFT: u32 = 0xA1;
 pub const VK_RIGHT_ALT: u32 = 0xA5;
 
@@ -688,6 +695,12 @@ pub const VK_RIGHT_ALT: u32 = 0xA5;
 pub struct Hotkey {
     pub mods: u8,
     pub vk: u32,
+}
+
+impl Hotkey {
+    pub fn is_unmodified_f24(self) -> bool {
+        self.vk == VK_F24 && self.mods == 0
+    }
 }
 
 /// "F8"、"Ctrl+Alt+J"、"CapsLock"、"RShift"、"RAlt"、"LCtrl+RAlt" の形を読む。
@@ -850,14 +863,49 @@ mod tests {
     }
 
     #[test]
-    fn retention_accepts_one_hour_and_rejects_unknown_values() {
-        assert_eq!(
-            parse("keep_worker_minutes = 60")
-                .unwrap()
-                .keep_worker_minutes,
-            60
-        );
+    fn retention_keeps_legacy_defaults_and_allowed_minutes() {
+        let default = parse(EXAMPLE_TOML).unwrap();
+        assert!(!default.keep_worker_resident);
+        assert_eq!(default.keep_worker_minutes, 0);
+        for minutes in [0, 1, 3, 5, 10, 60] {
+            let cfg = parse(&format!("keep_worker_minutes = {minutes}")).unwrap();
+            assert!(!cfg.keep_worker_resident);
+            assert_eq!(cfg.keep_worker_minutes, minutes);
+        }
         assert!(parse("keep_worker_minutes = 61").is_err());
+        assert!(parse("keep_worker_resident = true\nkeep_worker_minutes = 61").is_err());
+    }
+
+    #[test]
+    fn worker_retention_can_be_saved_and_reloaded_in_each_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "openhino-worker-retention-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut text = "keep_worker_minutes = 60\n[format]\n".to_owned();
+        for (resident, minutes) in [(true, 60), (false, 0), (false, 5), (true, 0)] {
+            let updated = set_values(
+                &text,
+                &[
+                    (None, "keep_worker_resident", toml::Value::from(resident)),
+                    (None, "keep_worker_minutes", toml::Value::from(minutes)),
+                ],
+            )
+            .unwrap();
+            save_at(&path, &updated).unwrap();
+            text = std::fs::read_to_string(&path).unwrap();
+            let cfg = parse(&text).unwrap();
+            assert_eq!(cfg.keep_worker_resident, resident);
+            assert_eq!(cfg.keep_worker_minutes, minutes as u32);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

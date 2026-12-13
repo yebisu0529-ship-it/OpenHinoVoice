@@ -379,6 +379,7 @@ fn wheel() {
 fn send_key_events<const N: usize>(vk: u16, key_up: [bool; N]) {
     let (virtual_key, scan, flags) = match vk {
         0x14 => (0, 0x3a, KEYEVENTF_SCANCODE),
+        0x87 => (0, 0x76, KEYEVENTF_SCANCODE),
         0xA0 => (0, 0x2a, KEYEVENTF_SCANCODE),
         0xA1 => (0, 0x36, KEYEVENTF_SCANCODE),
         0xA3 | 0xA5 => (vk, 0, KEYEVENTF_EXTENDEDKEY),
@@ -483,7 +484,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     app.kept_worker = Some(KeptWorker {
         worker,
         key,
-        expires: Instant::now() + Duration::from_secs(60),
+        expires: Some(Instant::now() + Duration::from_secs(60)),
     });
     app.sync_mirror();
     let ctrl_alt = config::parse_hotkey("LCtrl+RAlt").unwrap();
@@ -542,7 +543,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     hook::set_hotkey(Some(caps_lock), true);
     key_press(0x14);
     expect_idle();
-    assert!(!hook::caps_held());
+    assert!(!hook::dedicated_key_held());
     key_press(0x43);
     expected.push('c');
     wait_for(app, &key_rx, "Caps Lock tap keeps lowercase typing", |_| {
@@ -556,6 +557,21 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     expect_idle();
     send_key_events(0xA1, [true]);
     println!("core_e2e: Caps Lock tap preserved lowercase, wheel cancelled hold, right Shift stayed idle");
+    let f24 = config::parse_hotkey("F24").unwrap();
+    assert_eq!(f24.vk, config::VK_F24);
+    let f24_vk = f24.vk as u16;
+    hook::set_hotkey(Some(f24), true);
+    let before_f24_tap = sent.lock().unwrap().len();
+    let clipboard_before_f24_tap = "clipboard before F24 tap";
+    paste::copy_text_to_clipboard(clipboard_before_f24_tap, owner.0).unwrap();
+    key_press(f24_vk);
+    expect_idle();
+    assert_eq!(app.state, State::Idle);
+    assert!(!hook::dedicated_key_held());
+    assert_eq!(target.text(), expected);
+    assert_eq!(clipboard_text(owner.0), clipboard_before_f24_tap);
+    assert_eq!(sent.lock().unwrap().len(), before_f24_tap);
+    println!("core_e2e: F24 tap produced no hook event and left EDIT and clipboard unchanged");
     for (index, text) in [
         "音声入力テスト😀",
         "次の文章",
@@ -566,13 +582,15 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         "右Alt単独",
         "右Shift単独",
         "Caps Lockで確定",
+        "F24長押しで確定",
     ]
     .into_iter()
     .enumerate()
     {
         let chord = matches!(index, 4 | 5);
-        let modifier = index >= 4;
-        app.cfg.hold_to_talk = index != 0 && !modifier;
+        let delayed_hold = index >= 4;
+        let f24_hold = index == 9;
+        app.cfg.hold_to_talk = f24_hold || (index != 0 && !delayed_hold);
         let binding = if chord {
             ctrl_alt
         } else if index == 6 {
@@ -581,6 +599,8 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             right_shift
         } else if index == 8 {
             caps_lock
+        } else if f24_hold {
+            f24
         } else {
             hotkey
         };
@@ -593,8 +613,8 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_ne!(captured.process_id(), std::process::id());
         let samples = [vec![0.0; 3200], vec![0.3; 6400]].concat();
         app.fixture_recorder = Some(Recorder::fixture(16000, samples));
-        let held = index != 1 && !modifier;
-        if modifier {
+        let held = index != 1 && !delayed_hold;
+        if delayed_hold {
             if chord {
                 send_key_events(0xA2, [false]);
             }
@@ -610,8 +630,15 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_eq!(app.session.paste_target, Some(captured));
         assert!(app.session.recorder.is_some());
         if binding == caps_lock {
-            assert!(hook::caps_held());
+            assert!(hook::dedicated_key_held());
             send_key_events(0x14, [false, false]);
+        }
+        if f24_hold {
+            assert!(hook::dedicated_key_held());
+            send_key_events(f24_vk, [false, false]);
+            send_key_events(0x0D, [false, false, true]);
+            expect_idle();
+            assert_eq!(target.text(), expected);
         }
         if index == 3 {
             hook::set_hotkey(Some(config::Hotkey { mods: 0, vk: 0x78 }), true);
@@ -632,12 +659,12 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             pump(app, &key_rx);
             assert_eq!(app.state, State::Recording);
             send_key_events(second, [true]);
-        } else if modifier {
+        } else if delayed_hold {
             send_key_events(binding.vk as u16, [true]);
         } else if held {
             send_key_events(0x77, [false, true]);
         }
-        if !modifier && index != 2 {
+        if !delayed_hold && index != 2 {
             key_press(0x0D);
         }
         wait_for(app, &key_rx, "commit to request recognition", |_| {
@@ -686,7 +713,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
                 request_elapsed.as_micros(),
                 commit_started.elapsed().as_micros()
             );
-        } else if modifier {
+        } else if delayed_hold {
             println!(
                 "core_e2e: {text}, release to observed EDIT text {} us",
                 commit_started.elapsed().as_micros()
@@ -730,8 +757,11 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             "Successful insertion must leave the latest transcript available without history"
         );
         assert_eq!(target.text(), expected, "Copying must not insert again");
+        if f24_hold {
+            println!("core_e2e: F24 release inserted exactly once after F24 and Enter repeats");
+        }
     }
-    assert!(!hook::caps_held());
+    assert!(!hook::dedicated_key_held());
     key_press(0x44);
     expected.push('d');
     wait_for(
@@ -772,15 +802,16 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     assert_eq!(sent.lock().unwrap().len(), before_follow);
     println!("core_e2e: wheel during the next hold kept the previous result intact");
 
+    hook::set_hotkey(Some(f24), true);
     app.fixture_recorder = Some(Recorder::fixture(
         16000,
         [vec![0.0; 3200], vec![0.3; 6400]].concat(),
     ));
-    send_key_events(0xA1, [false]);
+    send_key_events(f24_vk, [false]);
     wait_for(
         app,
         &key_rx,
-        "second microphone capture",
+        "next F24 capture during formatting",
         App::capturing_next,
     );
     app.receive_format(FormatOutcome::Done {
@@ -791,9 +822,10 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     pump(app, &key_rx);
     assert!(app.pending_paste.is_some());
     assert!(app.paste_transaction.is_none());
+    assert!(hook::dedicated_key_held());
     assert_eq!(target.text(), expected);
     assert_eq!(clipboard_text(owner.0), original);
-    send_key_events(0xA1, [true]);
+    send_key_events(f24_vk, [true]);
     expected.push_str(previous);
     wait_for(
         app,
@@ -830,9 +862,47 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     );
     assert_eq!(clipboard_text(owner.0), original);
     assert_eq!(app.recoveries.count(), 0);
-    println!(
-        "core_e2e: overlapping right Shift dictations inserted in order and restored clipboard"
-    );
+    println!("core_e2e: F24 held the previous paste, then both dictations inserted in order");
+    app.cfg.model = "core-e2e.safetensors".into();
+    app.cfg.keep_worker_resident = true;
+    let kept = app.kept_worker.as_mut().unwrap();
+    kept.key = WorkerKey::for_config(&app.cfg);
+    kept.expires = None;
+    let warm_pid = kept.worker.process_id();
+    app.tick_idle_worker(Instant::now() + Duration::from_secs(24 * 60 * 60));
+    for cancellation in ["Escape", "hotkey settings change"] {
+        app.fixture_recorder = Some(Recorder::fixture(16000, vec![0.3; 9600]));
+        send_key_events(f24_vk, [false]);
+        wait_for(app, &key_rx, "F24 recording before cancellation", |app| {
+            app.state == State::Recording
+        });
+        let before_cancel = sent.lock().unwrap().len();
+        if cancellation == "Escape" {
+            key_press(0x1B);
+            wait_for(app, &key_rx, "Escape to cancel F24", |app| {
+                app.state == State::Idle
+            });
+        } else {
+            hook::set_hotkey(Some(hotkey), true);
+            hook::set_hotkey(Some(f24), true);
+        }
+        send_key_events(f24_vk, [true]);
+        wait_for(app, &key_rx, "F24 release after cancellation", |app| {
+            app.state == State::Idle && !hook::dedicated_key_held()
+        });
+        expect_idle();
+        assert_eq!(target.text(), expected);
+        assert_eq!(
+            app.kept_worker.as_ref().unwrap().worker.process_id(),
+            warm_pid
+        );
+        let requests = sent.lock().unwrap();
+        assert!(!requests[before_cancel..].lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["type"] == "transcribe")
+        }));
+        println!("core_e2e: F24 {cancellation} produced no recognition or EDIT insertion");
+    }
+    hook::set_hotkey(Some(right_shift), true);
     let before_typing = sent.lock().unwrap().len();
     app.fixture_recorder = Some(Recorder::fixture(16000, vec![0.3; 9600]));
     send_key_events(0xA1, [false]);

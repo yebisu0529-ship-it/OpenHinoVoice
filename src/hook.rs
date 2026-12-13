@@ -1,5 +1,6 @@
 use crate::config::{
-    Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_CAPS_LOCK, VK_RIGHT_ALT, VK_RIGHT_SHIFT,
+    Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_CAPS_LOCK, VK_F24, VK_RIGHT_ALT,
+    VK_RIGHT_SHIFT,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -19,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const HOLD_MS: u32 = 250;
+const VK_ENTER: u32 = 0x0D;
+const VK_ESC: u32 = 0x1B;
 const VK_LEFT_CTRL: u32 = 0xA2;
 const VK_RIGHT_CTRL: u32 = 0xA3;
 
@@ -56,7 +59,11 @@ impl HotkeyPress {
     }
 
     pub fn is_solo_hold(self) -> bool {
-        matches!(self.vk(), VK_RIGHT_SHIFT | VK_CAPS_LOCK)
+        matches!(self.vk(), VK_RIGHT_SHIFT | VK_CAPS_LOCK) || self.is_f24_hold()
+    }
+
+    fn is_f24_hold(self) -> bool {
+        self.settings as u32 == (VK_F24 | HOLD_TO_TALK)
     }
 
     fn needs_left_ctrl(self) -> bool {
@@ -101,9 +108,10 @@ const HOLD_TO_TALK: u32 = 1 << 24;
 static HOTKEY: AtomicU64 = AtomicU64::new(0x77);
 static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
 static CAPS_CAPTURED: AtomicBool = AtomicBool::new(false);
+static F24_HOLD_CAPTURED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn caps_held() -> bool {
-    CAPS_CAPTURED.load(Ordering::Acquire)
+pub(crate) fn dedicated_key_held() -> bool {
+    CAPS_CAPTURED.load(Ordering::Acquire) || F24_HOLD_CAPTURED.load(Ordering::Acquire)
 }
 thread_local! {
     static HOTKEY_KEYS: KeyStates = const { [const { Cell::new(None) }; 256] };
@@ -207,6 +215,7 @@ pub fn install(sender: Sender<KeyEvent>, hotkey: Hotkey, hold_to_talk: bool) -> 
                         }
                     }
                     clear_modifier_hold();
+                    F24_HOLD_CAPTURED.store(false, Ordering::Release);
                     let _ = UnhookWindowsHookEx(hook);
                 }
                 Err(error) => {
@@ -340,7 +349,7 @@ fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
         return false;
     }
     if MODIFIER_HOLD.get().is_none() {
-        if press.is_solo_hold() {
+        if matches!(press.vk(), VK_RIGHT_SHIFT | VK_CAPS_LOCK) {
             if [0x01, 0x02, 0x04, 0x05, 0x06]
                 .into_iter()
                 .any(|button| unsafe { GetAsyncKeyState(button) } < 0)
@@ -376,7 +385,7 @@ fn start_modifier_hold(timer: usize, now: u32) {
     }
     MODIFIER_HOLD.set(None);
     let expected_mods = match press.vk() {
-        VK_CAPS_LOCK => 0,
+        VK_CAPS_LOCK | VK_F24 => 0,
         VK_RIGHT_SHIFT => MOD_SHIFT,
         _ if press.needs_left_ctrl() => MOD_CTRL,
         _ => MOD_ALT,
@@ -395,9 +404,18 @@ fn start_modifier_hold(timer: usize, now: u32) {
     }
 }
 
-fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
+fn update_modifier_hold(vk: u32, is_down: bool, timestamp: u32, keys: &KeyStates) {
+    if let Some(ModifierHold::Waiting(press, timer)) = MODIFIER_HOLD.get() {
+        if press.is_f24_hold() && vk == VK_F24 && !is_down {
+            // A queued release can be delivered before the timer message.
+            start_modifier_hold(timer, timestamp);
+        }
+    }
     match MODIFIER_HOLD.get() {
         Some(ModifierHold::Waiting(press, _)) => {
+            if press.is_f24_hold() && vk == VK_ENTER {
+                return;
+            }
             let member = vk == press.vk() || (vk == VK_LEFT_CTRL && press.needs_left_ctrl());
             if is_down != member {
                 clear_modifier_hold();
@@ -406,8 +424,11 @@ fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
         Some(ModifierHold::Recording(press))
             if press.is_solo_hold() && is_down && vk != press.vk() =>
         {
+            if press.is_f24_hold() && vk == VK_ENTER {
+                return;
+            }
             clear_modifier_hold();
-            if vk != 0x1B {
+            if vk != VK_ESC || press.is_f24_hold() {
                 notify_key_event(KeyEvent::HotkeyInterrupted(press.id()));
             }
         }
@@ -423,7 +444,12 @@ fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
             };
             if finished {
                 clear_modifier_hold();
-                notify_key_event(KeyEvent::HotkeyReleased(press));
+                let event = if press.is_f24_hold() && !press.is_current() {
+                    KeyEvent::HotkeyInterrupted(press.id())
+                } else {
+                    KeyEvent::HotkeyReleased(press)
+                };
+                notify_key_event(event);
             }
         }
         _ => {}
@@ -435,10 +461,14 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
         let Some(key) = keys.get(vk as usize) else {
             return false;
         };
-        if !is_down && vk == VK_CAPS_LOCK {
-            CAPS_CAPTURED.store(false, Ordering::Release);
+        if !is_down {
+            match vk {
+                VK_CAPS_LOCK => CAPS_CAPTURED.store(false, Ordering::Release),
+                VK_F24 => F24_HOLD_CAPTURED.store(false, Ordering::Release),
+                _ => {}
+            }
         }
-        update_modifier_hold(vk, is_down, keys);
+        update_modifier_hold(vk, is_down, timestamp, keys);
         if !is_down {
             let Some(HotkeyDown::Captured(press)) = key.take() else {
                 return false;
@@ -463,6 +493,12 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
             id: NEXT_PRESS_ID.fetch_add(1, Ordering::Relaxed),
             down_at: timestamp,
         };
+        if packed == (VK_F24 | HOLD_TO_TALK) {
+            F24_HOLD_CAPTURED.store(true, Ordering::Release);
+            arm_modifier_hold(new_press(), keys);
+            key.set(Some(HotkeyDown::Captured(None)));
+            return true;
+        }
         if matches!(vk, VK_RIGHT_ALT | VK_RIGHT_SHIFT | VK_CAPS_LOCK) {
             // Lock state changes on the first down. Consume even taps and repeats.
             if vk == VK_CAPS_LOCK {
@@ -509,13 +545,18 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 return LRESULT(1);
             }
             let active = mirror() != MIRROR_IDLE || PENDING_KEYS.load(Ordering::SeqCst) > 0;
-            if vk == VIRTUAL_KEY(0x0D).0 as u32 {
+            let f24_held = F24_HOLD_CAPTURED.load(Ordering::Acquire);
+            if vk == VK_ENTER {
                 let trigger = HOTKEY.load(Ordering::SeqCst) as u32 & 0xffff;
                 let typing = matches!(trigger, VK_RIGHT_SHIFT | VK_CAPS_LOCK)
                     && HOTKEY_KEYS.with(|keys| keys[trigger as usize].get().is_some());
-                let (swallow, send) =
-                    capture_press(&ENTER_HELD, &ENTER_CAPTURED, is_down, active && !typing);
-                if send {
+                let (swallow, send) = capture_press(
+                    &ENTER_HELD,
+                    &ENTER_CAPTURED,
+                    is_down,
+                    f24_held || (active && !typing),
+                );
+                if send && !f24_held {
                     if let Some(sender) = SENDER.get() {
                         let _ = sender.send(KeyEvent::Enter);
                     }
@@ -526,9 +567,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 }
                 return CallNextHookEx(None, code, wparam, lparam);
             }
-            if vk == VIRTUAL_KEY(0x1B).0 as u32 {
-                let (swallow, send) = capture_press(&ESC_HELD, &ESC_CAPTURED, is_down, active);
-                if send {
+            if vk == VK_ESC {
+                let (swallow, send) =
+                    capture_press(&ESC_HELD, &ESC_CAPTURED, is_down, f24_held || active);
+                if send && !f24_held {
                     if let Some(sender) = SENDER.get() {
                         let _ = sender.send(KeyEvent::Esc);
                     }

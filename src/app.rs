@@ -34,9 +34,10 @@ const PCM_LIMIT_MESSAGE: &str = "録音データが128 MiBの安全上限を超�
 /// worker の死亡や時間切れで送り直す限界。連続でこれを超えたら録音を諦める
 const MAX_ASR_FAILURES: u32 = 4;
 
-/// 録音のあとに worker を残すか。残す時間の設定と、worker が ready かで決める
-fn keep_worker_decision(minutes: u32, ready: bool) -> bool {
-    minutes > 0 && ready
+const PREWARM_RETRY: Duration = Duration::from_secs(30);
+
+fn retain_worker(cfg: &Config) -> bool {
+    cfg.keep_worker_resident || cfg.keep_worker_minutes > 0
 }
 
 enum FormatOutcome {
@@ -400,7 +401,17 @@ impl WorkerKey {
 struct KeptWorker {
     worker: Worker,
     key: WorkerKey,
-    expires: Instant,
+    expires: Option<Instant>,
+}
+
+impl KeptWorker {
+    fn expired(&self, now: Instant) -> bool {
+        self.expires.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn reusable(&self, cfg: &Config, now: Instant) -> bool {
+        !self.expired(now) && self.key == WorkerKey::for_config(cfg) && self.worker.is_ready()
+    }
 }
 
 struct StartupWorker {
@@ -460,6 +471,7 @@ struct App {
     session: Session,
     kept_worker: Option<KeptWorker>,
     startup_worker: Option<StartupWorker>,
+    prewarm_retry_at: Option<Instant>,
     cancelled_startup_launch: Option<JoinHandle<()>>,
     format_tx: Sender<FormatOutcome>,
     /// 整形の結果の受け口。main のループが読み、テストも使う
@@ -531,6 +543,7 @@ impl App {
             state: State::Idle,
             kept_worker: None,
             startup_worker: None,
+            prewarm_retry_at: None,
             cancelled_startup_launch: None,
             format_tx,
             format_rx,
@@ -568,12 +581,30 @@ impl App {
         }
     }
 
-    fn prewarm_resident_worker(&mut self) {
-        if self.cfg.keep_worker_minutes > 0 && asr::is_redux_model(&self.cfg.model) {
-            let key = WorkerKey::for_config(&self.cfg);
-            self.startup_worker =
-                StartupWorker::launch(move || Worker::spawn(&key.executable, &key.model));
+    fn prewarm_resident_worker(&mut self, now: Instant) {
+        if !retain_worker(&self.cfg)
+            || !asr::is_redux_model(&self.cfg.model)
+            || !matches!(self.state, State::Idle)
+            || self.replay.is_some()
+            || self.quit_started.is_some()
+            || self.kept_worker.is_some()
+            || self.session.worker.is_some()
+            || self.startup_worker.is_some()
+            || self.prewarm_retry_at.is_some_and(|retry| now < retry)
+            || self
+                .cancelled_startup_launch
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
         }
+        self.prewarm_retry_at = Some(now + PREWARM_RETRY);
+        if !std::path::Path::new(&self.cfg.model).is_file() {
+            return;
+        }
+        let key = WorkerKey::for_config(&self.cfg);
+        self.startup_worker =
+            StartupWorker::launch(move || Worker::spawn(&key.executable, &key.model));
     }
 
     fn cancel_startup_worker(&mut self) {
@@ -627,11 +658,10 @@ impl App {
     }
 
     fn tick_idle_worker(&mut self, now: Instant) {
-        if self
-            .kept_worker
-            .as_ref()
-            .is_some_and(|kept| now >= kept.expires)
-        {
+        if self.kept_worker.as_mut().is_some_and(|kept| {
+            kept.expired(now)
+                || (kept.expires.is_none() && matches!(kept.worker.poll_terminal(), Some(Err(_))))
+        }) {
             let kept = self.kept_worker.take().unwrap();
             self.retire_worker(kept.worker);
         }
@@ -639,17 +669,21 @@ impl App {
             if let Some((worker, _)) = self.take_startup_worker(now, true) {
                 self.keep_worker(worker, WorkerKey::for_config(&self.cfg), now);
             }
+            if self.cfg.keep_worker_resident && self.kept_worker.is_none() {
+                self.prewarm_resident_worker(now);
+            }
         }
     }
 
     fn keep_worker(&mut self, worker: Worker, key: WorkerKey, now: Instant) {
-        if keep_worker_decision(self.cfg.keep_worker_minutes, worker.is_ready())
-            && key == WorkerKey::for_config(&self.cfg)
+        if retain_worker(&self.cfg) && worker.is_ready() && key == WorkerKey::for_config(&self.cfg)
         {
             self.kept_worker = Some(KeptWorker {
                 worker,
                 key,
-                expires: now + Duration::from_secs(u64::from(self.cfg.keep_worker_minutes) * 60),
+                expires: (!self.cfg.keep_worker_resident).then(|| {
+                    now + Duration::from_secs(u64::from(self.cfg.keep_worker_minutes) * 60)
+                }),
             });
         } else {
             self.retire_worker(worker);
@@ -667,9 +701,27 @@ impl App {
     }
 
     fn clear_idle_worker(&mut self) {
+        self.prewarm_retry_at = None;
         self.cancel_startup_worker();
         if let Some(kept) = self.kept_worker.take() {
             self.retire_worker(kept.worker);
+        }
+    }
+
+    fn replace_config(&mut self, cfg: Config, now: Instant) {
+        let previous = std::mem::replace(&mut self.cfg, cfg);
+        if self.cfg.model != previous.model
+            || self.cfg.speech_exe != previous.speech_exe
+            || !retain_worker(&self.cfg)
+        {
+            self.clear_idle_worker();
+        } else if self.cfg.keep_worker_resident != previous.keep_worker_resident
+            || self.cfg.keep_worker_minutes != previous.keep_worker_minutes
+        {
+            self.prewarm_retry_at = None;
+            if let Some(kept) = self.kept_worker.take() {
+                self.keep_worker(kept.worker, kept.key, now);
+            }
         }
     }
 
@@ -959,11 +1011,9 @@ impl App {
                 // 残しておいた worker があれば、起動とモデルの読み込みを飛ばして使う
                 let mut reused_worker = false;
                 let kept = match self.kept_worker.take() {
-                    Some(KeptWorker {
-                        mut worker,
-                        key,
-                        expires,
-                    }) if Instant::now() < expires && key == WorkerKey::for_config(&self.cfg) => {
+                    Some(kept) if kept.reusable(&self.cfg, Instant::now()) => {
+                        let mut worker = kept.worker;
+                        self.prewarm_retry_at = None;
                         worker.forget_ids();
                         reused_worker = true;
                         Some(worker)
@@ -1342,7 +1392,7 @@ impl App {
             && self.pending_paste.as_ref().is_some_and(|pending| {
                 pending.deadline <= now
                     || (self.recoveries.ready(pending.recovery_id)
-                        && !hook::caps_held()
+                        && !hook::dedicated_key_held()
                         && paste::no_modifiers_pressed())
             })
         {
@@ -1538,7 +1588,7 @@ impl App {
             self.quit_started
                 .map(|at| at + Duration::from_secs(5))
                 .filter(|deadline| *deadline > now),
-            self.kept_worker.as_ref().map(|kept| kept.expires),
+            self.kept_worker.as_ref().and_then(|kept| kept.expires),
             display_deadlines[0],
             display_deadlines[1],
         ]
@@ -2415,10 +2465,8 @@ pub mod replay {
                 );
             }
             let reusable = self.app.kept_worker.as_ref().is_some_and(|kept| {
-                kept.worker.is_ready()
+                kept.reusable(&self.app.cfg, Instant::now())
                     && Some(kept.worker.process_id()) == expected_pid
-                    && kept.expires > Instant::now()
-                    && kept.key == WorkerKey::for_config(&self.app.cfg)
             });
             if !reusable {
                 return Err(
@@ -2828,7 +2876,7 @@ pub fn run() {
 
     let mut app = App::new(cfg);
     if !matches!(&model_notice, Some(Ok(false))) {
-        app.prewarm_resident_worker();
+        app.prewarm_resident_worker(Instant::now());
     }
     app.sync_mirror();
     if app.cfg.startup_sound {
@@ -2874,12 +2922,6 @@ pub fn run() {
                         overlay::set_caption_anchor(&cfg.caption_position);
                         usage::ENABLED
                             .store(cfg.format.usage_log, std::sync::atomic::Ordering::Relaxed);
-                        if cfg.model != app.cfg.model
-                            || cfg.speech_exe != app.cfg.speech_exe
-                            || cfg.keep_worker_minutes != app.cfg.keep_worker_minutes
-                        {
-                            app.clear_idle_worker();
-                        }
                         if !cfg.recovery_history {
                             app.recoveries.disable();
                         }
@@ -2895,7 +2937,7 @@ pub fn run() {
                                 reason: "オフラインモードに切り替わりました".into(),
                             });
                         }
-                        app.cfg = cfg;
+                        app.replace_config(cfg, Instant::now());
                     }
                     Err(message) => {
                         app.execute(Action::ShowOverlay(OverlayKind::Error { message }));
@@ -3532,10 +3574,75 @@ mod flow_tests {
         let kept = app.kept_worker.as_ref().unwrap();
         assert_eq!(kept.worker.process_id(), pid);
         assert_eq!(kept.key, WorkerKey::for_config(&app.cfg));
-        assert_eq!(kept.expires, now + Duration::from_secs(63));
+        assert_eq!(kept.expires, Some(now + Duration::from_secs(63)));
         app.tick_idle_worker(now + Duration::from_secs(63));
         app.tick_idle_worker(now + Duration::from_secs(64));
         assert!(app.kept_worker.is_none());
+        assert!(app.startup_worker.is_none());
+    }
+
+    #[test]
+    fn resident_worker_survives_a_day_and_can_switch_back_to_timed_retention() {
+        let mut app = test_app();
+        app.cfg.model = "model.safetensors".into();
+        app.cfg.keep_worker_resident = true;
+        app.cfg.keep_worker_minutes = 0;
+        let now = Instant::now();
+        let (tx, rx) = channel();
+        let worker = asr::test_starting_worker(rx);
+        let pid = worker.process_id();
+        app.startup_worker = Some(StartupWorker {
+            started_at: now,
+            state: StartupWorkerState::Loading(worker),
+        });
+        tx.send(r#"{"type":"ready","protocol":4}"#.into()).unwrap();
+        app.tick_idle_worker(now);
+        let later = now + Duration::from_secs(24 * 60 * 60);
+        app.tick_idle_worker(later);
+        let kept = app.kept_worker.as_ref().unwrap();
+        assert!(kept.reusable(&app.cfg, later));
+        assert_eq!(kept.worker.process_id(), pid);
+        assert_eq!(kept.expires, None);
+        assert!(app.session.recorder.is_none());
+        assert!(app.startup_worker.is_none());
+        assert!(app.prewarm_retry_at.is_none());
+
+        let mut cfg = app.cfg.clone();
+        cfg.keep_worker_resident = false;
+        cfg.keep_worker_minutes = 1;
+        app.replace_config(cfg, later);
+        let kept = app.kept_worker.as_ref().unwrap();
+        assert_eq!(kept.worker.process_id(), pid);
+        assert_eq!(kept.expires, Some(later + Duration::from_secs(60)));
+        app.tick_idle_worker(later + Duration::from_secs(60));
+        assert!(app.kept_worker.is_none());
+        assert!(app.startup_worker.is_none());
+    }
+
+    #[test]
+    fn lost_resident_worker_retries_without_a_spawn_loop_or_relaunch_on_exit() {
+        let mut app = test_app();
+        app.cfg.model = "__missing_model__.safetensors".into();
+        app.cfg.keep_worker_resident = true;
+        let (tx, rx) = channel();
+        let now = Instant::now();
+        app.keep_worker(
+            asr::test_worker(rx, false),
+            WorkerKey::for_config(&app.cfg),
+            now,
+        );
+        drop(tx);
+        app.tick_idle_worker(now);
+        assert!(app.kept_worker.is_none());
+        assert_eq!(app.prewarm_retry_at, Some(now + PREWARM_RETRY));
+        app.tick_idle_worker(now + Duration::from_secs(1));
+        assert_eq!(app.prewarm_retry_at, Some(now + PREWARM_RETRY));
+        app.tick_idle_worker(now + PREWARM_RETRY);
+        assert_eq!(app.prewarm_retry_at, Some(now + PREWARM_RETRY * 2));
+        app.quit_started = Some(now);
+        app.clear_idle_worker();
+        app.tick_idle_worker(now + PREWARM_RETRY * 3);
+        assert!(app.prewarm_retry_at.is_none());
         assert!(app.startup_worker.is_none());
     }
 
@@ -3568,7 +3675,7 @@ mod flow_tests {
             let mut app = test_app();
             app.cfg.model = model.into();
             app.cfg.keep_worker_minutes = minutes;
-            app.prewarm_resident_worker();
+            app.prewarm_resident_worker(Instant::now());
             assert!(app.startup_worker.is_none());
         }
     }
@@ -3742,11 +3849,26 @@ mod flow_tests {
 
     #[test]
     fn a_ready_worker_is_kept_when_the_setting_says_so() {
-        // 残す時間が 0(初期値)のときは殺し、1 以上で ready なら残す
-        let _app = test_app();
-        assert!(!keep_worker_decision(0, true));
-        assert!(!keep_worker_decision(3, false));
-        assert!(keep_worker_decision(3, true));
+        let mut app = test_app();
+        for (minutes, resident, ready, retained) in [
+            (0, false, true, false),
+            (3, false, false, false),
+            (3, false, true, true),
+            (0, true, false, false),
+            (0, true, true, true),
+        ] {
+            app.cfg.keep_worker_minutes = minutes;
+            app.cfg.keep_worker_resident = resident;
+            let (_tx, rx) = channel();
+            let worker = if ready {
+                asr::test_worker(rx, false)
+            } else {
+                asr::test_starting_worker(rx)
+            };
+            app.keep_worker(worker, WorkerKey::for_config(&app.cfg), Instant::now());
+            assert_eq!(app.kept_worker.is_some(), retained);
+            app.clear_idle_worker();
+        }
     }
 
     fn test_app() -> App {
@@ -3766,6 +3888,7 @@ mod flow_tests {
             state: State::Idle,
             kept_worker: None,
             startup_worker: None,
+            prewarm_retry_at: None,
             cancelled_startup_launch: None,
             format_tx,
             format_rx,
@@ -3799,7 +3922,7 @@ mod flow_tests {
         app.kept_worker = Some(KeptWorker {
             worker: asr::test_worker(rx, false),
             key: WorkerKey::for_config(&app.cfg),
-            expires: Instant::now() + Duration::from_secs(60),
+            expires: Some(Instant::now() + Duration::from_secs(60)),
         });
         app
     }
@@ -4225,7 +4348,7 @@ mod flow_tests {
         app.kept_worker = Some(KeptWorker {
             worker: asr::test_worker(rx, false),
             key: WorkerKey::for_config(&app.cfg),
-            expires: Instant::now() + Duration::from_secs(5),
+            expires: Some(Instant::now() + Duration::from_secs(5)),
         });
         app.paste_notice = Some(OverlayKind::FormatSkipped {
             reason: "previous failure".into(),

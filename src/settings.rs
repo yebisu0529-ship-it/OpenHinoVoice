@@ -29,6 +29,9 @@ const HINOMARU_RED: Color32 = Color32::from_rgb(188, 0, 45);
 const OK_GREEN: Color32 = Color32::from_rgb(40, 140, 70);
 const SAMPLE: &str = "えーと、明日の会議は午後3時からに変更になりました。資料は、あのー、共有フォルダにおいてあります。";
 const MIC_TEST_DURATION: Duration = Duration::from_secs(10);
+const F24_HOLD_HELP: &str =
+    "F24 を単独で 250 ミリ秒長押しすると録音が始まります。録音表示が出たら話し、離すと確定します。短押しは無視します。";
+
 fn dedicated_hold_help(key: config::Hotkey) -> Option<&'static str> {
     if key.vk == config::VK_CAPS_LOCK {
         return Some("Caps Lock を単独で 250 ミリ秒長押しすると録音が始まり、離すと確定します。短押しで大文字ロックは切り替わりません。別のキー、クリック、ホイール操作で録音を取り消します。");
@@ -617,6 +620,11 @@ impl Settings {
                 "keep_worker_minutes",
                 V::from(self.cfg.keep_worker_minutes as i64),
             ),
+            (
+                None,
+                "keep_worker_resident",
+                V::from(self.cfg.keep_worker_resident),
+            ),
             (Some("format"), "provider", V::from(f.provider.as_str())),
             (Some("format"), "offline", V::from(f.offline)),
             (
@@ -1180,8 +1188,11 @@ impl Settings {
         self.microphone_controls(ui);
         ui.add_space(18.0);
         ui.strong("3. 話して入力する");
-        if let Some(help) = config::parse_hotkey(&self.cfg.hotkey).and_then(dedicated_hold_help) {
+        let hotkey = config::parse_hotkey(&self.cfg.hotkey);
+        if let Some(help) = hotkey.and_then(dedicated_hold_help) {
             ui.label(help);
+        } else if self.cfg.hold_to_talk && hotkey.is_some_and(config::Hotkey::is_unmodified_f24) {
+            ui.label(F24_HOLD_HELP);
         } else if self.cfg.hold_to_talk {
             ui.label(format!(
                 "{} を押して話す → 250ms 以上押したら離して確定。短押しなら Enter で確定",
@@ -1482,7 +1493,7 @@ impl Settings {
         section(ui, "入力");
         grid(ui, "input", |ui| {
             ui.label("録音開始キー");
-            let hold_help = ui
+            let (hotkey, hold_help) = ui
                 .vertical(|ui| {
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.cfg.hotkey)
@@ -1501,6 +1512,8 @@ impl Settings {
                             HINOMARU_RED,
                             "録音開始キーの入力を確認してください（例：Ctrl+Alt+J、F8、CapsLock）",
                         );
+                    } else if hotkey.is_some_and(config::Hotkey::is_unmodified_f24) {
+                        hint(ui, "物理 Caps Lock で使う場合は、Windows 側で Caps Lock を F24 に割り当てます。");
                     } else if hold_help.is_none() {
                         hint(
                             ui,
@@ -1516,7 +1529,7 @@ impl Settings {
                             "Windows のフィルター キーのショートカットが有効です。右 Shift を長く押すと録音に干渉する場合があります。",
                         );
                     }
-                    hold_help
+                    (hotkey, hold_help)
                 })
                 .inner;
             ui.end_row();
@@ -1528,10 +1541,19 @@ impl Settings {
                     hint(ui, "Esc で取り消せます。");
                 } else {
                     ui.checkbox(&mut self.cfg.hold_to_talk, "長押しして離すと確定");
-                    hint(
-                        ui,
-                        "オンの場合、録音開始キーを 250ms 以上押して離すと確定します。短押しは Enter で確定。Esc で取り消せます。",
-                    );
+                    if hotkey.is_some_and(config::Hotkey::is_unmodified_f24) {
+                        if self.cfg.hold_to_talk {
+                            hint(ui, F24_HOLD_HELP);
+                        } else {
+                            hint(ui, "長押しをオンにすると、F24 を 250 ミリ秒押して録音し、離すと確定します。");
+                        }
+                        hint(ui, "Esc で取り消せます。");
+                    } else {
+                        hint(
+                            ui,
+                            "オンの場合、録音開始キーを 250ms 以上押して離すと確定します。短押しは Enter で確定。Esc で取り消せます。",
+                        );
+                    }
                 }
             });
             ui.end_row();
@@ -1558,17 +1580,19 @@ impl Settings {
 
             ui.label("認識エンジンを残す時間");
             ui.vertical(|ui| {
+                let mut retention_minutes =
+                    (!self.cfg.keep_worker_resident).then_some(self.cfg.keep_worker_minutes);
                 egui::ComboBox::from_id_salt("keep_worker_minutes")
-                    .selected_text(if self.cfg.keep_worker_minutes == 0 {
-                        "残さない(今までどおり)".to_string()
-                    } else {
-                        format!("{}分", self.cfg.keep_worker_minutes)
+                    .selected_text(match retention_minutes {
+                        None => "常時".to_string(),
+                        Some(0) => "残さない(今までどおり)".to_string(),
+                        Some(minutes) => format!("{minutes}分"),
                     })
                     .show_ui(ui, |ui| {
                         for minutes in [0, 1, 3, 5, 10, 60] {
                             ui.selectable_value(
-                                &mut self.cfg.keep_worker_minutes,
-                                minutes,
+                                &mut retention_minutes,
+                                Some(minutes),
                                 if minutes == 0 {
                                     "残さない".to_string()
                                 } else {
@@ -1576,7 +1600,12 @@ impl Settings {
                                 },
                             );
                         }
+                        ui.selectable_value(&mut retention_minutes, None, "常時");
                     });
+                self.cfg.keep_worker_resident = retention_minutes.is_none();
+                if let Some(minutes) = retention_minutes {
+                    self.cfg.keep_worker_minutes = minutes;
+                }
                 hint(ui, "続けて話すとき、認識エンジンの起動とモデル読み込みの待ち時間を減らせます。残している間もエンジンのメモリを使います。使用量はモデルと PC によって変わります");
             });
             ui.end_row();
