@@ -35,8 +35,11 @@ pub const EXAMPLE_TOML: &str = r#"# speech.cpp の speech.exe。空なら %LOCAL
 speech_exe = ""
 # 認識モデル。speech.cpp のモデル名か .gguf のパス。名前なら初回に自動で取得する
 model = "haas-ja-v1.0:q4_k"
+# "LCtrl+RAlt" は左 Ctrl を先に押して右 Alt を 250ms 長押し。両方離して確定
+# "RAlt" は右 Alt 単独の 250ms 長押しで録音、離して確定
 hotkey = "F8"
-# true なら録音開始キーを 250ms 以上押して離すと確定する。短押しは Enter で確定、Esc で取り消す
+# 上記以外では、true にすると録音開始キーを 250ms 以上押して離すと確定する
+# 短押しは Enter で確定、Esc で取り消す
 hold_to_talk = false
 # 最大録音時間(分)。1、3、5、10、30、60から選択。到達時は自動で認識へ進む
 max_recording_minutes = 5
@@ -675,6 +678,7 @@ pub const MOD_CTRL: u8 = 1;
 pub const MOD_ALT: u8 = 2;
 pub const MOD_SHIFT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
+pub const VK_RIGHT_ALT: u32 = 0xA5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hotkey {
@@ -682,13 +686,19 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
-/// "F8"、"Ctrl+Alt+J"、"Ctrl+Shift+F8" の形を読む。マウスの設定アプリは修飾キー付きの組み合わせしか割り当てられないことがある
+/// "F8"、"Ctrl+Alt+J"、"RAlt"、"LCtrl+RAlt" の形を読む。
+/// マウスの設定アプリは修飾キー付きの組み合わせしか割り当てられないことがある。
 pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
     let mut mods = 0u8;
     let mut vk = None;
+    let mut left_ctrl = false;
     for part in name.split('+').map(|p| p.trim().to_ascii_uppercase()) {
         match part.as_str() {
             "CTRL" | "CONTROL" => mods |= MOD_CTRL,
+            "LCTRL" | "LEFTCTRL" | "CONTROLLEFT" | "左CTRL" => {
+                left_ctrl = true;
+                mods |= MOD_CTRL;
+            }
             "ALT" => mods |= MOD_ALT,
             "SHIFT" => mods |= MOD_SHIFT,
             "WIN" => mods |= MOD_WIN,
@@ -696,10 +706,17 @@ pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
             _ => return None,
         }
     }
-    vk.map(|vk| Hotkey { mods, vk })
+    let vk = vk?;
+    if (left_ctrl && vk != VK_RIGHT_ALT) || (vk == VK_RIGHT_ALT && !matches!(mods, 0 | MOD_CTRL)) {
+        return None;
+    }
+    Some(Hotkey { mods, vk })
 }
 
 fn parse_key(key: &str) -> Option<u32> {
+    if matches!(key, "RALT" | "RIGHTALT" | "ALTRIGHT" | "右ALT") {
+        return Some(VK_RIGHT_ALT);
+    }
     if key == "SPACE" {
         return Some(0x20);
     }
@@ -1074,6 +1091,40 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+J+K"), None);
         assert_eq!(parse_hotkey("Hyper+J"), None);
         assert_eq!(parse_hotkey(""), None);
+    }
+
+    #[test]
+    fn right_alt_hotkey_accepts_standalone_aliases() {
+        let expected = Some(Hotkey { mods: 0, vk: 0xA5 });
+        for name in ["RAlt", " rightalt ", "aLtRiGhT", "右Alt", "右alt"] {
+            assert_eq!(parse_hotkey(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn right_alt_hotkey_allows_only_the_left_control_chord() {
+        let expected = Some(Hotkey {
+            mods: MOD_CTRL,
+            vk: 0xA5,
+        });
+        for name in [
+            "LCtrl+RAlt",
+            "Ctrl+RAlt",
+            "右Alt + 左Ctrl",
+            "ControlLeft+AltRight",
+        ] {
+            assert_eq!(parse_hotkey(name), expected, "{name}");
+        }
+        for name in [
+            "RCtrl+RAlt",
+            "LCtrl+J",
+            "LCtrl+Alt+J",
+            "RightAlt+Shift",
+            "Alt+AltRight",
+            "右Alt+J",
+        ] {
+            assert_eq!(parse_hotkey(name), None, "{name}");
+        }
     }
 
     #[test]

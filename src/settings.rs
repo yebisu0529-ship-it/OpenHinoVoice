@@ -25,6 +25,17 @@ const HINOMARU_RED: Color32 = Color32::from_rgb(188, 0, 45);
 const OK_GREEN: Color32 = Color32::from_rgb(40, 140, 70);
 const SAMPLE: &str = "えーと、明日の会議は午後3時からに変更になりました。資料は、あのー、共有フォルダにおいてあります。";
 const MIC_TEST_DURATION: Duration = Duration::from_secs(10);
+fn right_alt_help(key: config::Hotkey) -> Option<&'static str> {
+    if key.vk != config::VK_RIGHT_ALT {
+        return None;
+    }
+    Some(if key.mods == config::MOD_CTRL {
+        "左 Ctrl を先に押し、右 Alt を 250 ミリ秒長押しすると録音が始まります。話し終えたら両方のキーを離して確定します。右 Ctrl では始まりません。"
+    } else {
+        "右 Alt を単独で 250 ミリ秒長押しすると録音が始まります。話し終えたらキーを離して確定します。"
+    })
+}
+
 const ASR_MODELS: [(&str, &str); 4] = [
     ("haas-ja-v1.0:q4_k", "Q4_K(0.35GB、既定)"),
     ("haas-ja-v1.0:q5_k", "Q5_K(0.43GB)"),
@@ -1126,7 +1137,9 @@ impl Settings {
         self.microphone_controls(ui);
         ui.add_space(18.0);
         ui.strong("3. 話して入力する");
-        if self.cfg.hold_to_talk {
+        if let Some(help) = config::parse_hotkey(&self.cfg.hotkey).and_then(right_alt_help) {
+            ui.label(help);
+        } else if self.cfg.hold_to_talk {
             ui.label(format!(
                 "{} を押して話す → 250ms 以上押したら離して確定。短押しなら Enter で確定",
                 self.cfg.hotkey
@@ -1426,35 +1439,49 @@ impl Settings {
         section(ui, "入力");
         grid(ui, "input", |ui| {
             ui.label("録音開始キー");
-            ui.vertical(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.hotkey)
-                        .id(egui::Id::unique("recording_hotkey"))
-                        .desired_width(180.0),
-                );
-                if self.validation_focus == Some(Page::Input) {
-                    response.request_focus();
-                    response.scroll_to_me(Some(egui::Align::Center));
-                    self.validation_focus = None;
-                }
-                if config::parse_hotkey(&self.cfg.hotkey).is_none() {
-                    ui.colored_label(HINOMARU_RED, "書き方が正しくありません(例: Ctrl+Alt+J、F8)");
-                } else {
-                    hint(
-                        ui,
-                        "マウスのボタンに割り当てるときは、同じ組み合わせを設定アプリにも入れます",
+            let right_alt = ui
+                .vertical(|ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.hotkey)
+                            .id(egui::Id::unique("recording_hotkey"))
+                            .desired_width(180.0),
                     );
-                }
-            });
+                    if self.validation_focus == Some(Page::Input) {
+                        response.request_focus();
+                        response.scroll_to_me(Some(egui::Align::Center));
+                        self.validation_focus = None;
+                    }
+                    let hotkey = config::parse_hotkey(&self.cfg.hotkey);
+                    let right_alt = hotkey.and_then(right_alt_help);
+                    if hotkey.is_none() {
+                        ui.colored_label(
+                            HINOMARU_RED,
+                            "録音開始キーの入力を確認してください（例：Ctrl+Alt+J、F8、LCtrl+RAlt）",
+                        );
+                    } else if right_alt.is_none() {
+                        hint(
+                            ui,
+                            "マウスのボタンに割り当てるときは、同じ組み合わせを設定アプリにも入れます",
+                        );
+                        hint(ui, "右 Alt の長押しには LCtrl+RAlt または RAlt を指定できます。");
+                    }
+                    right_alt
+                })
+                .inner;
             ui.end_row();
 
             ui.label("録音の確定");
             ui.vertical(|ui| {
-                ui.checkbox(&mut self.cfg.hold_to_talk, "長押しして離すと確定");
-                hint(
-                    ui,
-                    "オンの場合、録音開始キーを 250ms 以上押して離すと確定します。短押しは Enter で確定。Esc で取り消せます。",
-                );
+                if let Some(help) = right_alt {
+                    hint(ui, help);
+                    hint(ui, "Esc で取り消せます。");
+                } else {
+                    ui.checkbox(&mut self.cfg.hold_to_talk, "長押しして離すと確定");
+                    hint(
+                        ui,
+                        "オンの場合、録音開始キーを 250ms 以上押して離すと確定します。短押しは Enter で確定。Esc で取り消せます。",
+                    );
+                }
             });
             ui.end_row();
 

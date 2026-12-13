@@ -2,8 +2,11 @@
 speech_exe = ""
 # 認識モデル。speech.cpp のモデル名か .gguf のパス。名前なら初回に自動で取得する
 model = "haas-ja-v1.0:q4_k"
+# "LCtrl+RAlt" は左 Ctrl を先に押して右 Alt を 250ms 長押し。両方離して確定
+# "RAlt" は右 Alt 単独の 250ms 長押しで録音、離して確定
 hotkey = "F8"
-# true なら録音開始キーを 250ms 以上押して離すと確定する。短押しは Enter で確定、Esc で取り消す
+# 上記以外では、true にすると録音開始キーを 250ms 以上押して離すと確定する
+# 短押しは Enter で確定、Esc で取り消す
 hold_to_talk = false
 # 最大録音時間(分)。1、3、5、10、30、60から選択。到達時は自動で認識へ進む
 max_recording_minutes = 5

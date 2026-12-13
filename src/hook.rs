@@ -1,4 +1,4 @@
-use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_RIGHT_ALT};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -9,10 +9,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW,
+    SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
+
+const HOLD_MS: u32 = 250;
+const VK_LEFT_CTRL: u32 = 0xA2;
+const VK_RIGHT_CTRL: u32 = 0xA3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
@@ -39,7 +43,11 @@ impl HotkeyPress {
     }
 
     fn release(self, up_at: u32) -> Option<KeyEvent> {
-        (up_at.wrapping_sub(self.down_at) >= 250).then_some(KeyEvent::HotkeyReleased(self))
+        (up_at.wrapping_sub(self.down_at) >= HOLD_MS).then_some(KeyEvent::HotkeyReleased(self))
+    }
+
+    fn needs_left_ctrl(self) -> bool {
+        (self.settings >> 16) as u8 == MOD_CTRL
     }
 
     #[cfg(test)]
@@ -58,6 +66,14 @@ enum HotkeyDown {
     Captured(Option<HotkeyPress>),
 }
 
+#[derive(Clone, Copy)]
+enum AltHold {
+    Waiting(HotkeyPress, usize),
+    Recording(HotkeyPress),
+}
+
+type KeyStates = [Cell<Option<HotkeyDown>>; 256];
+
 pub const MIRROR_IDLE: u8 = 0;
 pub const MIRROR_RECORDING: u8 = 1;
 pub const MIRROR_RECOGNIZING: u8 = 2;
@@ -72,7 +88,8 @@ const HOLD_TO_TALK: u32 = 1 << 24;
 static HOTKEY: AtomicU64 = AtomicU64::new(0x77);
 static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    static HOTKEY_KEYS: [Cell<Option<HotkeyDown>>; 256] = const { [const { Cell::new(None) }; 256] };
+    static HOTKEY_KEYS: KeyStates = const { [const { Cell::new(None) }; 256] };
+    static ALT_HOLD: Cell<Option<AltHold>> = const { Cell::new(None) };
 }
 // A held Enter produces repeated WM_KEYDOWN messages. Only its first physical
 // press may advance Recording -> Recognizing or request raw text.
@@ -163,8 +180,15 @@ pub fn install(sender: Sender<KeyEvent>, hotkey: Hotkey, hold_to_talk: bool) -> 
                 Ok(hook) => {
                     if ready.send(Ok(id)).is_ok() {
                         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                            if message.message == WM_TIMER {
+                                start_alt_hold(message.wParam.0, message.time);
+                                continue;
+                            }
                             DispatchMessageW(&message);
                         }
+                    }
+                    if let Some(AltHold::Waiting(_, timer)) = ALT_HOLD.take() {
+                        let _ = KillTimer(None, timer);
                     }
                     let _ = UnhookWindowsHookEx(hook);
                 }
@@ -224,20 +248,119 @@ unsafe fn send_mask_key() {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+fn notify_start(press: Option<HotkeyPress>) -> bool {
+    let Some(sender) = SENDER.get() else {
+        return false;
+    };
+    // 本体が開始を処理する前の Enter/Esc も同じ録音の操作として捕捉する。
+    PENDING_KEYS.fetch_add(1, Ordering::SeqCst);
+    if sender
+        .send(KeyEvent::Hotkey(press.map(HotkeyPress::id)))
+        .is_err()
+    {
+        acknowledge_hotkey();
+        return false;
+    }
+    wake_resident();
+    true
+}
+
+fn notify_release(event: KeyEvent) {
+    if let Some(sender) = SENDER.get() {
+        let _ = sender.send(event);
+    }
+    wake_resident();
+}
+
+fn arm_alt_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
+    let chord = press.needs_left_ctrl();
+    if chord
+        && (keys[VK_LEFT_CTRL as usize].get().is_none()
+            || keys[VK_RIGHT_CTRL as usize].get().is_some())
+    {
+        return false;
+    }
+    if ALT_HOLD.get().is_none() {
+        let timer = unsafe { SetTimer(None, 0, HOLD_MS, None) };
+        if timer == 0 {
+            return false;
+        }
+        ALT_HOLD.set(Some(AltHold::Waiting(press, timer)));
+    }
+    // 単独モードでは Alt+Tab 等を通す。左 Ctrl を先に押した組み合わせだけを専有する。
+    chord
+}
+
+fn start_alt_hold(timer: usize, now: u32) {
+    let Some(AltHold::Waiting(press, expected)) = ALT_HOLD.get() else {
+        return;
+    };
+    if timer != expected || now.wrapping_sub(press.down_at) < HOLD_MS {
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    ALT_HOLD.set(None);
+    let expected_mods = if press.needs_left_ctrl() {
+        MOD_CTRL
+    } else {
+        MOD_ALT
+    };
+    if !press.is_current()
+        || unsafe { current_mods() } != expected_mods
+        || !notify_start(Some(press))
+    {
+        return;
+    }
+    ALT_HOLD.set(Some(AltHold::Recording(press)));
+    if !press.needs_left_ctrl() {
+        unsafe { send_mask_key() };
+    }
+}
+
+fn update_alt_hold(vk: u32, is_down: bool, keys: &KeyStates) {
+    match ALT_HOLD.get() {
+        Some(AltHold::Waiting(press, timer)) => {
+            let member = vk == VK_RIGHT_ALT || (vk == VK_LEFT_CTRL && press.needs_left_ctrl());
+            if is_down != member {
+                ALT_HOLD.set(None);
+                unsafe {
+                    let _ = KillTimer(None, timer);
+                }
+            }
+        }
+        Some(AltHold::Recording(press)) if !is_down => {
+            let finished = if press.needs_left_ctrl() {
+                match vk {
+                    VK_LEFT_CTRL => keys[VK_RIGHT_ALT as usize].get().is_none(),
+                    VK_RIGHT_ALT => keys[VK_LEFT_CTRL as usize].get().is_none(),
+                    _ => false,
+                }
+            } else {
+                vk == VK_RIGHT_ALT
+            };
+            if finished {
+                ALT_HOLD.set(None);
+                notify_release(KeyEvent::HotkeyReleased(press));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
     HOTKEY_KEYS.with(|keys| {
         let Some(key) = keys.get(vk as usize) else {
             return false;
         };
+        update_alt_hold(vk, is_down, keys);
         if !is_down {
             let Some(HotkeyDown::Captured(press)) = key.take() else {
                 return false;
             };
             if let Some(event) = press.and_then(|press| press.release(timestamp)) {
-                if let Some(sender) = SENDER.get() {
-                    let _ = sender.send(event);
-                }
-                wake_resident();
+                notify_release(event);
             }
             return true;
         }
@@ -251,28 +374,26 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
         if vk != packed & 0xffff || unsafe { current_mods() } != mods {
             return false;
         }
-        let Some(sender) = SENDER.get() else {
-            return false;
-        };
-        let press = (packed & HOLD_TO_TALK != 0).then(|| HotkeyPress {
+        let new_press = || HotkeyPress {
             settings,
             id: NEXT_PRESS_ID.fetch_add(1, Ordering::Relaxed),
             down_at: timestamp,
-        });
-        // 本体が開始を処理する前の Enter/Esc も同じ録音の操作として捕捉する。
-        PENDING_KEYS.fetch_add(1, Ordering::SeqCst);
-        if sender
-            .send(KeyEvent::Hotkey(press.map(HotkeyPress::id)))
-            .is_err()
-        {
-            acknowledge_hotkey();
+        };
+        if vk == VK_RIGHT_ALT {
+            let capture = arm_alt_hold(new_press(), keys);
+            if capture {
+                key.set(Some(HotkeyDown::Captured(None)));
+            }
+            return capture;
+        }
+        let press = (packed & HOLD_TO_TALK != 0).then(new_press);
+        if !notify_start(press) {
             return false;
         }
         key.set(Some(HotkeyDown::Captured(press)));
         if mods & (MOD_ALT | MOD_WIN) != 0 {
             unsafe { send_mask_key() };
         }
-        wake_resident();
         true
     })
 }

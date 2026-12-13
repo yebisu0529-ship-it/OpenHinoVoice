@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
@@ -358,16 +359,17 @@ fn key_press(vk: u16) {
 }
 
 fn send_key_events<const N: usize>(vk: u16, key_up: [bool; N]) {
+    let flags = if matches!(vk, 0xA3 | 0xA5) {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        Default::default()
+    };
     let keys = key_up.map(|up| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk),
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    Default::default()
-                },
+                dwFlags: if up { flags | KEYEVENTF_KEYUP } else { flags },
                 ..Default::default()
             },
         },
@@ -463,18 +465,63 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         expires: Instant::now() + Duration::from_secs(60),
     });
     app.sync_mirror();
+    let ctrl_alt = config::parse_hotkey("LCtrl+RAlt").unwrap();
+    hook::set_hotkey(Some(ctrl_alt), true);
+    let expect_idle = || {
+        assert_eq!(
+            key_rx.recv_timeout(Duration::from_millis(400)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "Unexpected activation during a tap or another shortcut"
+        );
+    };
+    send_key_events(0xA2, [false]);
+    key_press(0xA5);
+    send_key_events(0xA2, [true]);
+    expect_idle();
+    send_key_events(0xA5, [false]);
+    expect_idle();
+    send_key_events(0xA2, [false]);
+    expect_idle();
+    send_key_events(0xA5, [true]);
+    send_key_events(0xA2, [true]);
+    send_key_events(0xA3, [false]);
+    send_key_events(0xA5, [false]);
+    expect_idle();
+    send_key_events(0xA5, [true]);
+    send_key_events(0xA3, [true]);
+    send_key_events(0xA2, [false]);
+    send_key_events(0xA5, [false]);
+    key_press(0x78);
+    expect_idle();
+    send_key_events(0xA5, [true]);
+    send_key_events(0xA2, [true]);
+    println!(
+        "core_e2e: short tap, Alt alone, Alt first, right Ctrl and interrupted chord stayed idle"
+    );
     let mut expected = String::from("前置き:");
     for (index, text) in [
         "音声入力テスト😀",
         "次の文章",
         "長押しの文章",
         "設定変更後の文章",
+        "右Altから離す",
+        "左Ctrlから離す",
+        "右Alt単独",
     ]
     .into_iter()
     .enumerate()
     {
-        app.cfg.hold_to_talk = index != 0;
-        hook::set_hotkey(Some(hotkey), app.cfg.hold_to_talk);
+        let chord = matches!(index, 4 | 5);
+        let alt = chord || index == 6;
+        app.cfg.hold_to_talk = index != 0 && !alt;
+        let binding = if chord {
+            ctrl_alt
+        } else if alt {
+            config::parse_hotkey("RAlt").unwrap()
+        } else {
+            hotkey
+        };
+        hook::set_hotkey(Some(binding), app.cfg.hold_to_talk);
         let seeded_clipboard = format!("previous clipboard {index}");
         paste::copy_text_to_clipboard(&seeded_clipboard, owner.0).unwrap();
         assert_eq!(unsafe { GetForegroundWindow() }, target.top);
@@ -483,13 +530,18 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_ne!(captured.process_id(), std::process::id());
         let samples = [vec![0.0; 3200], vec![0.3; 6400]].concat();
         app.fixture_recorder = Some(Recorder::fixture(16000, samples));
-        let held = index != 1;
-        if held {
+        let held = index != 1 && !alt;
+        if alt {
+            if chord {
+                send_key_events(0xA2, [false]);
+            }
+            send_key_events(0xA5, [false]);
+        } else if held {
             send_key_events(0x77, [false]);
         } else {
             key_press(0x77);
         }
-        wait_for(app, &key_rx, "F8 to start recording", |app| {
+        wait_for(app, &key_rx, "hotkey to start recording", |app| {
             app.state == State::Recording
         });
         assert_eq!(app.session.paste_target, Some(captured));
@@ -503,10 +555,22 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             key_press(0x78);
         }
         let commit_started = Instant::now();
-        if held {
+        if chord {
+            let (first, second) = if index == 4 {
+                (0xA5, 0xA2)
+            } else {
+                (0xA2, 0xA5)
+            };
+            send_key_events(first, [true]);
+            pump(app, &key_rx);
+            assert_eq!(app.state, State::Recording);
+            send_key_events(second, [true]);
+        } else if alt {
+            send_key_events(0xA5, [true]);
+        } else if held {
             send_key_events(0x77, [false, true]);
         }
-        if index != 2 {
+        if !alt && index != 2 {
             key_press(0x0D);
         }
         wait_for(app, &key_rx, "commit to request recognition", |_| {
@@ -555,6 +619,11 @@ fn record_enter_pastes_once_and_restores_clipboard() {
                 request_elapsed.as_micros(),
                 commit_started.elapsed().as_micros()
             );
+        } else if alt {
+            println!(
+                "core_e2e: {text}, release to observed EDIT text {} us",
+                commit_started.elapsed().as_micros()
+            );
         }
         let independent_copy = index == 1;
         if independent_copy {
@@ -595,6 +664,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         );
         assert_eq!(target.text(), expected, "Copying must not insert again");
     }
+    hook::set_hotkey(Some(hotkey), true);
     let text = "publication lock must not deliver this text";
     let seeded_clipboard = "original clipboard before publication lock";
     paste::copy_text_to_clipboard(seeded_clipboard, owner.0).unwrap();
