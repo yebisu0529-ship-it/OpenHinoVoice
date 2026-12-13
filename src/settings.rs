@@ -32,6 +32,14 @@ const ASR_MODELS: [(&str, &str); 4] = [
     ("haas-ja-v1.0", "Q8_0(0.66GB、最も正確)"),
 ];
 
+fn redux_label() -> &'static str {
+    if std::env::var("OHV_HAAS_ENGINE").is_ok_and(|v| v == "turbo") {
+        "Haas Redux  /  GPU 優先"
+    } else {
+        "Haas Redux  /  CPU"
+    }
+}
+
 pub fn run() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("OpenHinoVoice")
@@ -1153,7 +1161,7 @@ impl Settings {
         if asr::is_redux_model(&self.cfg.model) {
             let path = std::path::Path::new(&self.cfg.model);
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            ui.label(format!("Haas Redux  /  CPU  ·  {name}"));
+            ui.label(format!("{}  ·  {name}", redux_label()));
             if path.is_file() {
                 ui.colored_label(OK_GREEN, "モデルファイルを確認しました");
             } else {
@@ -1373,7 +1381,7 @@ impl Settings {
             ui.label("認識エンジン");
             ui.label(if asr::is_redux_model(&self.cfg.model) {
                 if exe_ready {
-                    "Haas Redux  /  CPU"
+                    redux_label()
                 } else {
                     "Python が見つかりません"
                 }
@@ -1479,7 +1487,7 @@ impl Settings {
                         format!("{}分", self.cfg.keep_worker_minutes)
                     })
                     .show_ui(ui, |ui| {
-                        for minutes in [0, 1, 3, 5, 10] {
+                        for minutes in [0, 1, 3, 5, 10, 60] {
                             ui.selectable_value(
                                 &mut self.cfg.keep_worker_minutes,
                                 minutes,
@@ -2172,7 +2180,7 @@ impl Settings {
 
             if asr::is_redux_model(&self.cfg.model) {
                 ui.label("認識モデル");
-                ui.label("Haas Redux  /  CPU");
+                ui.label(redux_label());
                 ui.end_row();
                 ui.label("Python");
                 ui.add(egui::TextEdit::singleline(&mut self.cfg.speech_exe).desired_width(340.0));

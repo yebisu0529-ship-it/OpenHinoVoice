@@ -85,13 +85,33 @@ pub fn cancel_message(id: &str) -> String {
     serde_json::json!({ "type": "cancel", "id": id }).to_string()
 }
 
-// 0.9.4 installed on Windows uses protocol 3; current speech.cpp uses 4.
-fn parse_ready(line: &str) -> Result<Option<u64>, AsrError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Speech(u64),
+    HaasCpu,
+    HaasTurbo,
+}
+
+impl Backend {
+    fn protocol(self) -> u64 {
+        match self {
+            Self::Speech(version) => version,
+            Self::HaasCpu | Self::HaasTurbo => 4,
+        }
+    }
+}
+
+fn parse_ready(line: &str) -> Result<Option<Backend>, AsrError> {
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|e| AsrError::Protocol(e.to_string()))?;
     match value["type"].as_str() {
         Some("ready") => match value["protocol"].as_u64() {
-            Some(protocol @ (3 | 4)) => Ok(Some(protocol)),
+            Some(4) => Ok(Some(match value["engine"].as_str() {
+                Some("fast" | "reference") => Backend::HaasCpu,
+                Some("turbo") => Backend::HaasTurbo,
+                _ => Backend::Speech(4),
+            })),
+            Some(3) => Ok(Some(Backend::Speech(3))),
             _ => Err(AsrError::Protocol(
                 "未対応の worker protocol です（3 または 4 が必要）".into(),
             )),
@@ -301,8 +321,7 @@ pub struct Worker {
     /// 要求 id ごとの chunk の seq。1 つの id を 1 つの要求にしか使わないので、
     /// この map は起動し直すと新しくなる
     seqs: HashMap<String, u64>,
-    ready: bool,
-    protocol: u64,
+    backend: Option<Backend>,
 }
 
 pub(crate) fn is_redux_model(model: &str) -> bool {
@@ -322,14 +341,24 @@ fn worker_command(exe: &str, model: &str) -> Result<Command, AsrError> {
                 "アプリと同じフォルダに haas_worker.py を置いてください".into(),
             ));
         }
-        command
-            .args(["-I", "-X", "utf8"])
-            .arg(&script)
-            .env("HAAS_REDUX_DIR", script.parent().unwrap())
-            .env("CUDA_VISIBLE_DEVICES", "-1");
+        configure_redux_worker(
+            &mut command,
+            &script,
+            std::env::var_os("OHV_HAAS_ENGINE").as_deref(),
+        );
     }
     command.arg("worker").arg(model);
     Ok(command)
+}
+
+fn configure_redux_worker(command: &mut Command, script: &Path, engine: Option<&std::ffi::OsStr>) {
+    command
+        .args(["-I", "-X", "utf8"])
+        .arg(script)
+        .env("HAAS_REDUX_DIR", script.parent().unwrap());
+    if engine != Some(std::ffi::OsStr::new("turbo")) {
+        command.env("CUDA_VISIBLE_DEVICES", "-1");
+    }
 }
 
 impl Worker {
@@ -360,6 +389,7 @@ impl Worker {
                         if tx.send(l).is_err() {
                             break;
                         }
+                        crate::hook::wake_resident();
                     }
                     Err(_) => break,
                 }
@@ -370,14 +400,13 @@ impl Worker {
             writer,
             lines: rx,
             seqs: HashMap::new(),
-            ready: false,
-            protocol: 0,
+            backend: None,
         })
     }
 
     #[allow(dead_code)] // Used by the explicit, ignored ASR integration test.
     pub fn wait_ready(&mut self, timeout: Duration) -> Result<(), AsrError> {
-        if self.ready {
+        if self.is_ready() {
             return Ok(());
         }
         let deadline = Instant::now() + timeout;
@@ -388,9 +417,8 @@ impl Worker {
             }
             match self.lines.recv_timeout(remain) {
                 Ok(line) => {
-                    if let Some(protocol) = parse_ready(&line)? {
-                        self.protocol = protocol;
-                        self.ready = true;
+                    self.backend = parse_ready(&line)?;
+                    if self.is_ready() {
                         return Ok(());
                     }
                 }
@@ -405,20 +433,32 @@ impl Worker {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready
+        self.backend.is_some()
+    }
+
+    pub(crate) fn live_chunk_size(&self) -> usize {
+        match self.backend {
+            Some(Backend::HaasCpu | Backend::HaasTurbo) => 64 * 1024,
+            _ => 3200,
+        }
+    }
+
+    pub(crate) fn caption_interval(&self) -> Duration {
+        if self.backend == Some(Backend::HaasTurbo) {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(1)
+        }
     }
 
     pub fn try_ready(&mut self) -> Result<bool, AsrError> {
-        if self.ready {
+        if self.is_ready() {
             return Ok(true);
         }
         match self.lines.try_recv() {
             Ok(line) => {
-                if let Some(protocol) = parse_ready(&line)? {
-                    self.protocol = protocol;
-                    self.ready = true;
-                }
-                Ok(self.ready)
+                self.backend = parse_ready(&line)?;
+                Ok(self.is_ready())
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(false),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -446,7 +486,8 @@ impl Worker {
         sample_rate: u32,
         words: &str,
     ) -> Result<bool, AsrError> {
-        let msg = transcribe_message(id, sample_rate, words, self.protocol);
+        let protocol = self.backend.map_or(0, Backend::protocol);
+        let msg = transcribe_message(id, sample_rate, words, protocol);
         self.writer.enqueue(msg)
     }
 
@@ -654,16 +695,14 @@ pub fn test_worker(lines: std::sync::mpsc::Receiver<String>, broken_stdin: bool)
         writer,
         lines,
         seqs: HashMap::new(),
-        ready: true,
-        protocol: 4,
+        backend: Some(Backend::Speech(4)),
     }
 }
 
 #[cfg(test)]
 pub fn test_starting_worker(lines: std::sync::mpsc::Receiver<String>) -> Worker {
     let mut worker = test_worker(lines, false);
-    worker.ready = false;
-    worker.protocol = 0;
+    worker.backend = None;
     worker
 }
 
@@ -703,8 +742,7 @@ pub fn test_worker_with_recorder(
         }),
         lines,
         seqs: HashMap::new(),
-        ready: true,
-        protocol: 4,
+        backend: Some(Backend::Speech(4)),
     };
     (worker, buffer)
 }
@@ -1054,6 +1092,30 @@ mod tests {
     }
 
     #[test]
+    fn redux_only_inherits_cuda_visibility_for_the_turbo_launcher() {
+        use std::ffi::OsStr;
+
+        for (engine, expected) in [
+            (None, Some("-1")),
+            (Some("legacy"), Some("-1")),
+            (Some("Turbo"), Some("-1")),
+            (Some("turbo"), None),
+        ] {
+            let mut command = Command::new("python.exe");
+            configure_redux_worker(
+                &mut command,
+                Path::new("app/haas_worker.py"),
+                engine.map(OsStr::new),
+            );
+            let visibility = command
+                .get_envs()
+                .find(|(key, _)| *key == "CUDA_VISIBLE_DEVICES")
+                .and_then(|(_, value)| value);
+            assert_eq!(visibility, expected.map(OsStr::new));
+        }
+    }
+
+    #[test]
     fn a_model_limit_is_not_a_complete_transcript() {
         let terminal =
             parse_terminal(r#"{"type":"end","id":"s0","stop":"model_limit","text":"途中だけ"}"#)
@@ -1106,14 +1168,32 @@ mod tests {
     }
 
     #[test]
+    fn live_transfer_uses_the_reported_backend_even_after_cpu_fallback() {
+        for (engine, bytes, millis) in [
+            ("turbo", 65536, 300),
+            ("fast", 65536, 1000),
+            ("reference", 65536, 1000),
+            ("other", 3200, 1000),
+        ] {
+            let (tx, rx) = channel();
+            let mut worker = test_starting_worker(rx);
+            let ready = serde_json::json!({"type":"ready", "protocol":4, "engine":engine});
+            tx.send(ready.to_string()).unwrap();
+            assert!(worker.try_ready().unwrap());
+            assert_eq!(worker.live_chunk_size(), bytes);
+            assert_eq!(worker.caption_interval(), Duration::from_millis(millis));
+        }
+    }
+
+    #[test]
     fn ready_checks_installed_and_current_protocols_and_startup_failure() {
         assert_eq!(
             parse_ready(r#"{"type":"ready","protocol":3,"version":"0.9.4"}"#).unwrap(),
-            Some(3)
+            Some(Backend::Speech(3))
         );
         assert_eq!(
             parse_ready(r#"{"type":"ready","protocol":4,"version":"0.10.0"}"#).unwrap(),
-            Some(4)
+            Some(Backend::Speech(4))
         );
         for line in [
             r#"{"type":"ready","protocol":2}"#,
@@ -1332,8 +1412,7 @@ mod tests {
             writer: WriterQueue::spawn(stdin),
             lines,
             seqs: HashMap::new(),
-            ready: true,
-            protocol: 3,
+            backend: Some(Backend::Speech(3)),
         };
         assert!(worker.send_chunk("r", &vec![1; 256 * 1024]).unwrap());
         std::thread::sleep(Duration::from_millis(100));
@@ -1428,8 +1507,7 @@ mod tests {
             }),
             lines: channel().1,
             seqs: HashMap::new(),
-            ready: true,
-            protocol: 4,
+            backend: Some(Backend::Speech(4)),
         };
         assert!(worker.send_chunk("s0", &[1, 2]).unwrap());
         assert!(worker.send_chunk("s0", &[3, 4]).unwrap());
@@ -1507,8 +1585,7 @@ mod tests {
             }),
             lines: channel().1,
             seqs: HashMap::new(),
-            ready: true,
-            protocol: 4,
+            backend: Some(Backend::Speech(4)),
         };
         let sent_lines = || -> Vec<String> {
             buffer
@@ -1570,8 +1647,7 @@ mod tests {
             writer,
             lines,
             seqs: HashMap::new(),
-            ready: false,
-            protocol: 0,
+            backend: None,
         };
         assert!(worker.child.try_wait().unwrap().is_none());
         worker.request_stop();

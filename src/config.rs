@@ -73,7 +73,7 @@ caption_position = "top"
 # Edit モード。文を選んだ状態で録音を始めると、話した指示で選んだ部分を
 # 書き換える。専用のキーはなく、いつもの録音開始キーを使う
 edit_mode = true
-# 録音のあと、この分数の間は認識エンジンを残す(0、1、3、5、10)。
+# 録音のあと、この分数の間は認識エンジンを残す(0、1、3、5、10、60)。
 # 続けて話すときの準備時間がなくなるが、その間はモデルぶんのメモリを使う
 keep_worker_minutes = 0
 
@@ -507,8 +507,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
     if !matches!(cfg.max_recording_minutes, 1 | 3 | 5 | 10 | 30 | 60) {
         return Err("最大録音時間は1、3、5、10、30、60分から選択してください".into());
     }
-    if !matches!(cfg.keep_worker_minutes, 0 | 1 | 3 | 5 | 10) {
-        return Err("認識エンジンを残す時間は0、1、3、5、10分から選択してください".into());
+    if !matches!(cfg.keep_worker_minutes, 0 | 1 | 3 | 5 | 10 | 60) {
+        return Err("認識エンジンを残す時間は0、1、3、5、10、60分から選択してください".into());
     }
     crate::lexicon::validate(&cfg.terms)?;
     Ok(cfg)
@@ -814,6 +814,17 @@ mod tests {
         upgrade_legacy_defaults(&mut cfg);
         assert_eq!(cfg.prompt, custom);
         assert_eq!(cfg.timeout_ms, 5000);
+    }
+
+    #[test]
+    fn retention_accepts_one_hour_and_rejects_unknown_values() {
+        assert_eq!(
+            parse("keep_worker_minutes = 60")
+                .unwrap()
+                .keep_worker_minutes,
+            60
+        );
+        assert!(parse("keep_worker_minutes = 61").is_err());
     }
 
     #[test]

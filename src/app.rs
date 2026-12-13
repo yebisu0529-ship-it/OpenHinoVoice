@@ -11,8 +11,9 @@ use overlay::{Mode, Tone};
 use sound::Sound;
 use state::{Action, Event, OverlayKind, State};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -139,9 +140,6 @@ impl Sending {
 struct Partial {
     id: String,
 }
-
-/// 1 tick で worker に送る塊。0.1 秒分。録音中の送り方と同じ大きさにする
-const ASR_CHUNK_BYTES: usize = 16000 / 10 * 2;
 
 struct Session {
     quiet: bool,
@@ -402,6 +400,42 @@ struct KeptWorker {
     key: WorkerKey,
     expires: Instant,
 }
+
+struct StartupWorker {
+    started_at: Instant,
+    state: StartupWorkerState,
+}
+
+enum StartupWorkerState {
+    Launching {
+        result: Receiver<Worker>,
+        task: JoinHandle<()>,
+    },
+    Loading(Worker),
+}
+
+impl StartupWorker {
+    fn launch(
+        spawn: impl FnOnce() -> Result<Worker, asr::AsrError> + Send + 'static,
+    ) -> Option<Self> {
+        let started_at = Instant::now();
+        // Keep ownership on the launch thread until the app accepts the worker.
+        let (sender, result) = sync_channel::<Worker>(0);
+        let task = std::thread::Builder::new()
+            .spawn(move || {
+                let Ok(worker) = spawn() else { return };
+                if let Err(undelivered) = sender.send(worker) {
+                    undelivered.0.shutdown();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            started_at,
+            state: StartupWorkerState::Launching { result, task },
+        })
+    }
+}
+
 struct PendingPaste {
     text: String,
     target: Option<paste::PasteTarget>,
@@ -422,8 +456,9 @@ struct App {
     cfg: Config,
     state: State,
     session: Session,
-    /// 録音のあとに残した認識エンジン。keep_worker_minutes の設定があるときだけ
     kept_worker: Option<KeptWorker>,
+    startup_worker: Option<StartupWorker>,
+    cancelled_startup_launch: Option<JoinHandle<()>>,
     format_tx: Sender<FormatOutcome>,
     /// 整形の結果の受け口。main のループが読み、テストも使う
     format_rx: Receiver<FormatOutcome>,
@@ -492,6 +527,8 @@ impl App {
             cfg,
             state: State::Idle,
             kept_worker: None,
+            startup_worker: None,
+            cancelled_startup_launch: None,
             format_tx,
             format_rx,
             format_generation: FormatGeneration::default(),
@@ -524,6 +561,101 @@ impl App {
                 .push(std::thread::spawn(move || worker.shutdown()));
         } else {
             retire_worker(worker);
+        }
+    }
+
+    fn prewarm_resident_worker(&mut self) {
+        if self.cfg.keep_worker_minutes > 0 && asr::is_redux_model(&self.cfg.model) {
+            let key = WorkerKey::for_config(&self.cfg);
+            self.startup_worker =
+                StartupWorker::launch(move || Worker::spawn(&key.executable, &key.model));
+        }
+    }
+
+    fn cancel_startup_worker(&mut self) {
+        if let Some(startup) = self.startup_worker.take() {
+            match startup.state {
+                StartupWorkerState::Launching { result, task } => {
+                    drop(result);
+                    self.cancelled_startup_launch = Some(task);
+                }
+                StartupWorkerState::Loading(worker) => self.retire_worker(worker),
+            }
+        }
+    }
+
+    fn take_startup_worker(
+        &mut self,
+        now: Instant,
+        wait_for_ready: bool,
+    ) -> Option<(Worker, Instant)> {
+        if asr::ready_timed_out(self.startup_worker.as_ref()?.started_at, now) {
+            self.cancel_startup_worker();
+            return None;
+        }
+        let mut startup = self.startup_worker.take()?;
+        let mut worker = match startup.state {
+            StartupWorkerState::Loading(worker) => worker,
+            StartupWorkerState::Launching { ref result, .. } => match result.try_recv() {
+                Ok(worker) => worker,
+                Err(TryRecvError::Empty) => {
+                    self.startup_worker = Some(startup);
+                    return None;
+                }
+                Err(TryRecvError::Disconnected) => return None,
+            },
+        };
+        if wait_for_ready {
+            match worker.try_ready() {
+                Ok(true) => {}
+                Ok(false) => {
+                    startup.state = StartupWorkerState::Loading(worker);
+                    self.startup_worker = Some(startup);
+                    return None;
+                }
+                Err(_) => {
+                    self.retire_worker(worker);
+                    return None;
+                }
+            }
+        }
+        Some((worker, startup.started_at))
+    }
+
+    fn tick_idle_worker(&mut self, now: Instant) {
+        if self
+            .kept_worker
+            .as_ref()
+            .is_some_and(|kept| now >= kept.expires)
+        {
+            let kept = self.kept_worker.take().unwrap();
+            self.retire_worker(kept.worker);
+        }
+        if matches!(self.state, State::Idle) {
+            if let Some((worker, _)) = self.take_startup_worker(now, true) {
+                self.keep_worker(worker, WorkerKey::for_config(&self.cfg), now);
+            }
+        }
+    }
+
+    fn keep_worker(&mut self, worker: Worker, key: WorkerKey, now: Instant) {
+        if keep_worker_decision(self.cfg.keep_worker_minutes, worker.is_ready())
+            && key == WorkerKey::for_config(&self.cfg)
+        {
+            self.kept_worker = Some(KeptWorker {
+                worker,
+                key,
+                expires: now + Duration::from_secs(u64::from(self.cfg.keep_worker_minutes) * 60),
+            });
+        } else {
+            self.retire_worker(worker);
+        }
+    }
+
+    fn clear_idle_worker(&mut self) {
+        self.cancel_startup_worker();
+        if let Some(kept) = self.kept_worker.take() {
+            self.retire_worker(kept.worker);
         }
     }
 
@@ -715,6 +847,7 @@ impl App {
     }
 
     fn teardown_session(&mut self) {
+        self.cancel_startup_worker();
         if let Some(id) = self.session.recovery_id.take() {
             self.recoveries.abandon(id);
         }
@@ -766,6 +899,17 @@ impl App {
                     self.fail_session(message);
                     return false;
                 }
+                let recovery_id = if self.replay.is_none() {
+                    match self.recoveries.reserve(self.cfg.recovery_history) {
+                        Ok(id) => Some(id),
+                        Err(message) => {
+                            self.fail_session(message);
+                            return false;
+                        }
+                    }
+                } else {
+                    None
+                };
                 // 残しておいた worker があれば、起動とモデルの読み込みを飛ばして使う
                 let mut reused_worker = false;
                 let kept = match self.kept_worker.take() {
@@ -784,17 +928,6 @@ impl App {
                     }
                     None => None,
                 };
-                let recovery_id = if self.replay.is_none() {
-                    match self.recoveries.reserve(self.cfg.recovery_history) {
-                        Ok(id) => Some(id),
-                        Err(message) => {
-                            self.fail_session(message);
-                            return false;
-                        }
-                    }
-                } else {
-                    None
-                };
                 self.session = Session::new(&self.cfg);
                 self.session.quiet = self.replay.is_some();
                 self.session.recovery_id = recovery_id;
@@ -811,7 +944,7 @@ impl App {
                         }
                     }
                 }
-                if self.session.worker.is_none() {
+                if self.session.worker.is_none() && self.startup_worker.is_none() {
                     match Worker::spawn(&self.session.cfg.speech_exe, &self.session.cfg.model) {
                         Ok(worker) => {
                             self.session.worker = Some(worker);
@@ -822,12 +955,15 @@ impl App {
                         }
                     }
                 }
-                self.session.engine_preparing = !self.session.worker.as_ref().unwrap().is_ready();
+                self.session.engine_preparing = self
+                    .session
+                    .worker
+                    .as_ref()
+                    .is_none_or(|worker| !worker.is_ready());
                 if let Some(replay) = &mut self.replay {
-                    replay.worker_started(
-                        self.session.worker.as_ref().unwrap().process_id(),
-                        reused_worker,
-                    );
+                    if let Some(worker) = self.session.worker.as_ref() {
+                        replay.worker_started(worker.process_id(), reused_worker);
+                    }
                     self.session.sample_rate = replay.sample_rate;
                     self.session.segmenter = segment::Segmenter::new(replay.sample_rate);
                 } else {
@@ -1048,6 +1184,15 @@ impl App {
                 return true;
             }
             Action::ShowOverlay(kind) => {
+                let cfg = &self.session.cfg;
+                if matches!(kind, OverlayKind::ApiKeyMissing)
+                    && asr::is_redux_model(&cfg.model)
+                    && cfg.format.offline
+                    && cfg.format.provider == "local"
+                    && cfg.format.model.is_empty()
+                {
+                    return true;
+                }
                 if self.pending_paste.is_some() {
                     self.paste_notice = Some(kind);
                 } else if matches!(kind, OverlayKind::Recording)
@@ -1209,6 +1354,7 @@ impl App {
                 self.recoveries.abandon(pending.recovery_id);
             }
             self.teardown_session();
+            self.clear_idle_worker();
             self.set_state(State::Idle);
         }
         if self.paste_transaction.is_some() {
@@ -1238,13 +1384,7 @@ impl App {
         ) {
             return true;
         }
-        if let Some(kept) = self.kept_worker.take() {
-            if Instant::now() < kept.expires {
-                self.kept_worker = Some(kept);
-            } else {
-                retire_worker(kept.worker);
-            }
-        }
+        self.tick_idle_worker(Instant::now());
         unsafe {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1317,6 +1457,7 @@ impl App {
             self.quit_started
                 .map(|at| at + Duration::from_secs(5))
                 .filter(|deadline| *deadline > now),
+            self.kept_worker.as_ref().map(|kept| kept.expires),
             display_deadlines[0],
             display_deadlines[1],
         ]
@@ -1631,11 +1772,25 @@ impl App {
         // 仮の認識も同じ仕組みで送る
         if ready && !restart && fatal.is_none() {
             let mut send_failed = false;
-            let sending = self.session.sending.as_mut();
-            if let Some(sending) = sending {
+            if self.session.sending.is_none()
+                && !self
+                    .session
+                    .intervals
+                    .iter()
+                    .any(|i| !i.done && i.transcribe_at.is_some())
+            {
+                if let Some(interval) = self.session.intervals.iter().find(|i| !i.done) {
+                    self.session.sending = Some(Sending::new(
+                        false,
+                        interval.id.clone(),
+                        interval.pcm.clone(),
+                    ));
+                }
+            }
+            if let Some(sending) = self.session.sending.as_mut() {
                 let worker = self.session.worker.as_mut().unwrap();
                 while sending.offset < sending.pcm.len() {
-                    let end = (sending.offset + ASR_CHUNK_BYTES).min(sending.pcm.len());
+                    let end = (sending.offset + worker.live_chunk_size()).min(sending.pcm.len());
                     let chunk = &sending.pcm[sending.offset..end];
                     match worker.send_chunk(&sending.id, chunk) {
                         Ok(true) => {
@@ -1686,24 +1841,6 @@ impl App {
                         Err(_) => send_failed = true,
                     }
                 }
-            } else if !self
-                .session
-                .intervals
-                .iter()
-                .any(|i| !i.done && i.transcribe_at.is_some())
-            {
-                if let Some(interval) = self
-                    .session
-                    .intervals
-                    .iter()
-                    .find(|i| !i.done && i.transcribe_at.is_none())
-                {
-                    self.session.sending = Some(Sending::new(
-                        false,
-                        interval.id.clone(),
-                        interval.pcm.clone(),
-                    ));
-                }
             }
             if send_failed {
                 self.session.asr_failures += 1;
@@ -1746,25 +1883,18 @@ impl App {
                 }),
             );
             if let Some(worker) = self.session.worker.take() {
-                if keep_worker_decision(self.cfg.keep_worker_minutes, worker.is_ready())
-                    && WorkerKey::for_config(&self.cfg) == WorkerKey::for_config(&self.session.cfg)
-                {
-                    self.kept_worker = Some(KeptWorker {
-                        worker,
-                        key: WorkerKey::for_config(&self.session.cfg),
-                        expires: Instant::now()
-                            + Duration::from_secs(u64::from(self.cfg.keep_worker_minutes) * 60),
-                    });
-                } else {
-                    self.retire_worker(worker);
-                }
+                self.keep_worker(
+                    worker,
+                    WorkerKey::for_config(&self.session.cfg),
+                    Instant::now(),
+                );
             }
             let has_api_key = self.session.cfg.has_api_key();
             self.dispatch(Event::AsrDone { text, has_api_key });
         }
     }
 
-    /// 話している途中の仮の認識。1 秒ごとに、閉じていない区間のその時点までの音を
+    /// 話している途中の仮の認識。閉じていない区間のその時点までの音を
     /// 別の要求(p*)として送る。確定の処理を優先し、確定が残っている間は送らない。
     /// 新しい仮を送るときは、前の仮を cancel する
     fn tick_partial(&mut self) {
@@ -1774,10 +1904,13 @@ impl App {
         if self.session.sending.is_some() || self.session.intervals.iter().any(|i| !i.done) {
             return;
         }
+        let Some(worker) = self.session.worker.as_ref() else {
+            return;
+        };
         if self
             .session
             .last_partial_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            .is_some_and(|at| at.elapsed() < worker.caption_interval())
         {
             return;
         }
@@ -1787,7 +1920,7 @@ impl App {
             return;
         }
         let pcm = audio::samples_to_pcm_le(audio);
-        if self.session.worker.is_none() || !matches!(self.cancel_partial(), Ok(true)) {
+        if !matches!(self.cancel_partial(), Ok(true)) {
             return;
         }
         let id = format!("p{}", self.session.next_partial_index);
@@ -1843,6 +1976,17 @@ impl App {
     fn ensure_worker(&mut self) -> Result<bool, String> {
         if self.session.worker.is_some() {
             return Ok(true);
+        }
+        if let Some((worker, started_at)) = self.take_startup_worker(Instant::now(), false) {
+            if let Some(replay) = &mut self.replay {
+                replay.worker_started(worker.process_id(), false);
+            }
+            self.session.worker = Some(worker);
+            self.session.worker_spawned_at = started_at;
+            return Ok(true);
+        }
+        if self.startup_worker.is_some() {
+            return Ok(false);
         }
         if self
             .session
@@ -2601,6 +2745,9 @@ pub fn run() {
     };
 
     let mut app = App::new(cfg);
+    if !matches!(&model_notice, Some(Ok(false))) {
+        app.prewarm_resident_worker();
+    }
     app.sync_mirror();
     if app.cfg.startup_sound {
         app.sfx(Sound::Startup);
@@ -2649,9 +2796,7 @@ pub fn run() {
                             || cfg.speech_exe != app.cfg.speech_exe
                             || cfg.keep_worker_minutes != app.cfg.keep_worker_minutes
                         {
-                            if let Some(kept) = app.kept_worker.take() {
-                                retire_worker(kept.worker);
-                            }
+                            app.clear_idle_worker();
                         }
                         if !cfg.recovery_history {
                             app.recoveries.disable();
@@ -2709,13 +2854,14 @@ pub fn run() {
     }
 
     app.teardown_session();
-    if let Some(kept) = app.kept_worker.take() {
-        retire_worker(kept.worker);
-    }
+    app.clear_idle_worker();
     hook::uninstall();
     crate::preview_ipc::unregister_endpoint(overlay::hwnd());
     sound::stop();
     overlay::remove_tray();
+    if let Some(task) = app.cancelled_startup_launch.take() {
+        let _ = task.join();
+    }
     let _ = LPARAM(0);
     let _ = WPARAM(0);
 }
@@ -3224,6 +3370,144 @@ mod flow_tests {
     }
 
     #[test]
+    fn pending_startup_launch_preserves_audio_through_key_release() {
+        let mut app = test_app();
+        app.cfg.format.offline = false;
+        app.cfg.live_caption = true;
+        app.cfg.partial_caption = true;
+        app.replay = Some(Box::new(ReplayCapture {
+            sample_rate: 16_000,
+            ..ReplayCapture::default()
+        }));
+        let (launch_tx, launch_rx) = channel();
+        let (worker_tx, worker_rx) = channel();
+        let (worker, sent) = asr::test_worker_with_recorder(worker_rx);
+        let pid = worker.process_id();
+        app.startup_worker = StartupWorker::launch(move || {
+            if launch_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                worker.shutdown();
+                return Err(asr::AsrError::Timeout("test launch".into()));
+            }
+            Ok(worker)
+        });
+        let started_at = app.startup_worker.as_ref().unwrap().started_at;
+
+        let press = hook::HotkeyPress::fixture();
+        app.dispatch(Event::F8);
+        app.recording_press = Some(press.id());
+        assert_eq!(app.state, State::Recording);
+        assert!(app.session.worker.is_none());
+        assert!(app.session.engine_preparing);
+        let samples = vec![0.3; 8_000];
+        app.session.recorder = Some(Recorder::fixture(16_000, samples.clone()));
+        app.tick_session();
+        assert_eq!(app.session.segmenter.open_samples(), samples.as_slice());
+        app.release_recording_hotkey(press);
+        assert!(matches!(app.state, State::Recognizing { .. }));
+        assert!(app.session.stop_requested);
+        assert_eq!(
+            app.session.intervals[0].pcm.as_ref(),
+            audio::samples_to_pcm_le(&samples).as_slice()
+        );
+        assert!(sent_lines(&sent).is_empty());
+
+        launch_tx.send(()).unwrap();
+        let lines = wait_for_sent(&sent, "transcribe", "s0", || app.tick_session());
+        assert_eq!(app.session.worker.as_ref().unwrap().process_id(), pid);
+        assert_eq!(app.session.worker_spawned_at, started_at);
+        assert_eq!(app.session.asr_failures, 0);
+        assert!(lines.iter().all(|line| line["id"] == "s0"));
+        worker_tx
+            .send(r#"{"type":"end","id":"s0","text":"確定","stop":"complete"}"#.into())
+            .unwrap();
+        app.tick_session();
+        assert_eq!(
+            app.replay.as_ref().unwrap().outcome,
+            Some(Ok("確定".into()))
+        );
+    }
+
+    #[test]
+    fn ready_startup_worker_uses_the_same_cache_and_expires_once() {
+        let mut app = test_app();
+        app.cfg.model = "model.safetensors".into();
+        app.cfg.keep_worker_minutes = 1;
+        let now = Instant::now();
+        let (tx, rx) = channel();
+        let worker = asr::test_starting_worker(rx);
+        let pid = worker.process_id();
+        app.startup_worker = Some(StartupWorker {
+            started_at: now,
+            state: StartupWorkerState::Loading(worker),
+        });
+        app.tick_idle_worker(now);
+        assert!(app.startup_worker.is_some());
+        assert!(app.kept_worker.is_none());
+        assert!(app.session.recorder.is_none());
+        assert!(app.session.paste_target.is_none());
+        tx.send(r#"{"type":"ready","protocol":4}"#.into()).unwrap();
+        app.tick_idle_worker(now + Duration::from_secs(3));
+        let kept = app.kept_worker.as_ref().unwrap();
+        assert_eq!(kept.worker.process_id(), pid);
+        assert_eq!(kept.key, WorkerKey::for_config(&app.cfg));
+        assert_eq!(kept.expires, now + Duration::from_secs(63));
+        app.tick_idle_worker(now + Duration::from_secs(63));
+        app.tick_idle_worker(now + Duration::from_secs(64));
+        assert!(app.kept_worker.is_none());
+        assert!(app.startup_worker.is_none());
+    }
+
+    #[test]
+    fn idle_startup_error_and_timeout_discard_the_attempt() {
+        for should_timeout in [false, true] {
+            let mut app = test_app();
+            let now = Instant::now();
+            let (tx, rx) = channel();
+            if !should_timeout {
+                tx.send(r#"{"type":"fatal","error":{"message":"bad model"}}"#.into())
+                    .unwrap();
+            }
+            app.startup_worker = Some(StartupWorker {
+                started_at: now,
+                state: StartupWorkerState::Loading(asr::test_starting_worker(rx)),
+            });
+            let elapsed = if should_timeout { 180 } else { 0 };
+            app.tick_idle_worker(now + Duration::from_secs(elapsed));
+            app.tick_idle_worker(now + Duration::from_secs(elapsed + 1));
+            assert!(app.startup_worker.is_none());
+            assert!(app.kept_worker.is_none());
+            assert_eq!(app.state, State::Idle);
+        }
+    }
+
+    #[test]
+    fn startup_prewarm_requires_a_redux_model_and_worker_retention() {
+        for (model, minutes) in [("model.safetensors", 0), ("haas-ja-v1.0:q4_k", 1)] {
+            let mut app = test_app();
+            app.cfg.model = model.into();
+            app.cfg.keep_worker_minutes = minutes;
+            app.prewarm_resident_worker();
+            assert!(app.startup_worker.is_none());
+        }
+    }
+
+    #[test]
+    fn clearing_the_idle_worker_reclaims_an_unclaimed_launch() {
+        let mut app = test_app();
+        let (launch_tx, launch_rx) = channel();
+        let (_tx, rx) = channel();
+        app.startup_worker = StartupWorker::launch(move || {
+            launch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(asr::test_starting_worker(rx))
+        });
+        app.clear_idle_worker();
+        assert!(app.startup_worker.is_none());
+        launch_tx.send(()).unwrap();
+        app.cancelled_startup_launch.take().unwrap().join().unwrap();
+        assert!(app.kept_worker.is_none());
+    }
+
+    #[test]
     fn completed_recognition_releases_or_keeps_the_worker_immediately() {
         for minutes in [0, 3] {
             let mut app = test_app();
@@ -3360,6 +3644,8 @@ mod flow_tests {
             cfg,
             state: State::Idle,
             kept_worker: None,
+            startup_worker: None,
+            cancelled_startup_launch: None,
             format_tx,
             format_rx,
             format_generation: FormatGeneration::default(),
@@ -3699,10 +3985,28 @@ mod flow_tests {
 
     #[test]
     fn sending_shares_pcm_and_advances_without_allocating_chunks() {
-        let pcm: Arc<[u8]> = vec![7; ASR_CHUNK_BYTES * 3].into();
+        let pcm: Arc<[u8]> = vec![7; 9600].into();
         let sending = Sending::new(false, "s0".into(), pcm.clone());
         assert!(Arc::ptr_eq(&pcm, &sending.pcm));
         assert_eq!(sending.offset, 0);
+    }
+
+    #[test]
+    fn direct_offline_haas_does_not_warn_about_a_missing_api_key() {
+        let mut app = test_app();
+        app.session.cfg.model = "model.safetensors".into();
+        app.session.cfg.format.provider = "local".into();
+        app.session.cfg.format.offline = true;
+        app.session.cfg.format.model.clear();
+        app.set_state(State::Recognizing {
+            raw_requested: false,
+        });
+        app.dispatch(Event::AsrDone {
+            text: "本文".into(),
+            has_api_key: false,
+        });
+        assert_eq!(app.pending_paste.as_ref().unwrap().text, "本文");
+        assert!(app.paste_notice.is_none());
     }
 
     #[test]
