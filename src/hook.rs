@@ -1,4 +1,4 @@
-use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_RIGHT_ALT};
+use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_RIGHT_ALT, VK_RIGHT_SHIFT};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -22,6 +22,7 @@ const VK_RIGHT_CTRL: u32 = 0xA3;
 pub enum KeyEvent {
     Hotkey(Option<u64>),
     HotkeyReleased(HotkeyPress),
+    HotkeyInterrupted(u64),
     Enter,
     Esc,
 }
@@ -46,6 +47,10 @@ impl HotkeyPress {
         (up_at.wrapping_sub(self.down_at) >= HOLD_MS).then_some(KeyEvent::HotkeyReleased(self))
     }
 
+    fn vk(self) -> u32 {
+        self.settings as u32 & 0xffff
+    }
+
     fn needs_left_ctrl(self) -> bool {
         (self.settings >> 16) as u8 == MOD_CTRL
     }
@@ -67,7 +72,7 @@ enum HotkeyDown {
 }
 
 #[derive(Clone, Copy)]
-enum AltHold {
+enum ModifierHold {
     Waiting(HotkeyPress, usize),
     Recording(HotkeyPress),
 }
@@ -89,7 +94,7 @@ static HOTKEY: AtomicU64 = AtomicU64::new(0x77);
 static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static HOTKEY_KEYS: KeyStates = const { [const { Cell::new(None) }; 256] };
-    static ALT_HOLD: Cell<Option<AltHold>> = const { Cell::new(None) };
+    static MODIFIER_HOLD: Cell<Option<ModifierHold>> = const { Cell::new(None) };
 }
 // A held Enter produces repeated WM_KEYDOWN messages. Only its first physical
 // press may advance Recording -> Recognizing or request raw text.
@@ -181,13 +186,13 @@ pub fn install(sender: Sender<KeyEvent>, hotkey: Hotkey, hold_to_talk: bool) -> 
                     if ready.send(Ok(id)).is_ok() {
                         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                             if message.message == WM_TIMER {
-                                start_alt_hold(message.wParam.0, message.time);
+                                start_modifier_hold(message.wParam.0, message.time);
                                 continue;
                             }
                             DispatchMessageW(&message);
                         }
                     }
-                    if let Some(AltHold::Waiting(_, timer)) = ALT_HOLD.take() {
+                    if let Some(ModifierHold::Waiting(_, timer)) = MODIFIER_HOLD.take() {
                         let _ = KillTimer(None, timer);
                     }
                     let _ = UnhookWindowsHookEx(hook);
@@ -265,34 +270,43 @@ fn notify_start(press: Option<HotkeyPress>) -> bool {
     true
 }
 
-fn notify_release(event: KeyEvent) {
+fn notify_key_event(event: KeyEvent) {
     if let Some(sender) = SENDER.get() {
         let _ = sender.send(event);
     }
     wake_resident();
 }
 
-fn arm_alt_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
+fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
     let chord = press.needs_left_ctrl();
+    if press.vk() == VK_RIGHT_SHIFT
+        && keys.iter().enumerate().any(|(vk, key)| {
+            vk != VK_RIGHT_SHIFT as usize
+                && key.get().is_some()
+                && unsafe { GetAsyncKeyState(vk as i32) } < 0
+        })
+    {
+        return false;
+    }
     if chord
         && (keys[VK_LEFT_CTRL as usize].get().is_none()
             || keys[VK_RIGHT_CTRL as usize].get().is_some())
     {
         return false;
     }
-    if ALT_HOLD.get().is_none() {
+    if MODIFIER_HOLD.get().is_none() {
         let timer = unsafe { SetTimer(None, 0, HOLD_MS, None) };
         if timer == 0 {
             return false;
         }
-        ALT_HOLD.set(Some(AltHold::Waiting(press, timer)));
+        MODIFIER_HOLD.set(Some(ModifierHold::Waiting(press, timer)));
     }
     // 単独モードでは Alt+Tab 等を通す。左 Ctrl を先に押した組み合わせだけを専有する。
     chord
 }
 
-fn start_alt_hold(timer: usize, now: u32) {
-    let Some(AltHold::Waiting(press, expected)) = ALT_HOLD.get() else {
+fn start_modifier_hold(timer: usize, now: u32) {
+    let Some(ModifierHold::Waiting(press, expected)) = MODIFIER_HOLD.get() else {
         return;
     };
     if timer != expected || now.wrapping_sub(press.down_at) < HOLD_MS {
@@ -301,36 +315,47 @@ fn start_alt_hold(timer: usize, now: u32) {
     unsafe {
         let _ = KillTimer(None, timer);
     }
-    ALT_HOLD.set(None);
-    let expected_mods = if press.needs_left_ctrl() {
+    MODIFIER_HOLD.set(None);
+    let expected_mods = if press.vk() == VK_RIGHT_SHIFT {
+        MOD_SHIFT
+    } else if press.needs_left_ctrl() {
         MOD_CTRL
     } else {
         MOD_ALT
     };
     if !press.is_current()
+        || preview_blocked()
         || unsafe { current_mods() } != expected_mods
         || !notify_start(Some(press))
     {
         return;
     }
-    ALT_HOLD.set(Some(AltHold::Recording(press)));
-    if !press.needs_left_ctrl() {
+    MODIFIER_HOLD.set(Some(ModifierHold::Recording(press)));
+    if press.vk() == VK_RIGHT_ALT && !press.needs_left_ctrl() {
         unsafe { send_mask_key() };
     }
 }
 
-fn update_alt_hold(vk: u32, is_down: bool, keys: &KeyStates) {
-    match ALT_HOLD.get() {
-        Some(AltHold::Waiting(press, timer)) => {
-            let member = vk == VK_RIGHT_ALT || (vk == VK_LEFT_CTRL && press.needs_left_ctrl());
+fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
+    match MODIFIER_HOLD.get() {
+        Some(ModifierHold::Waiting(press, timer)) => {
+            let member = vk == press.vk() || (vk == VK_LEFT_CTRL && press.needs_left_ctrl());
             if is_down != member {
-                ALT_HOLD.set(None);
+                MODIFIER_HOLD.set(None);
                 unsafe {
                     let _ = KillTimer(None, timer);
                 }
             }
         }
-        Some(AltHold::Recording(press)) if !is_down => {
+        Some(ModifierHold::Recording(press))
+            if press.vk() == VK_RIGHT_SHIFT && is_down && vk != VK_RIGHT_SHIFT =>
+        {
+            MODIFIER_HOLD.set(None);
+            if vk != 0x1B {
+                notify_key_event(KeyEvent::HotkeyInterrupted(press.id()));
+            }
+        }
+        Some(ModifierHold::Recording(press)) if !is_down => {
             let finished = if press.needs_left_ctrl() {
                 match vk {
                     VK_LEFT_CTRL => keys[VK_RIGHT_ALT as usize].get().is_none(),
@@ -338,11 +363,11 @@ fn update_alt_hold(vk: u32, is_down: bool, keys: &KeyStates) {
                     _ => false,
                 }
             } else {
-                vk == VK_RIGHT_ALT
+                vk == press.vk()
             };
             if finished {
-                ALT_HOLD.set(None);
-                notify_release(KeyEvent::HotkeyReleased(press));
+                MODIFIER_HOLD.set(None);
+                notify_key_event(KeyEvent::HotkeyReleased(press));
             }
         }
         _ => {}
@@ -354,13 +379,13 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
         let Some(key) = keys.get(vk as usize) else {
             return false;
         };
-        update_alt_hold(vk, is_down, keys);
+        update_modifier_hold(vk, is_down, keys);
         if !is_down {
             let Some(HotkeyDown::Captured(press)) = key.take() else {
                 return false;
             };
             if let Some(event) = press.and_then(|press| press.release(timestamp)) {
-                notify_release(event);
+                notify_key_event(event);
             }
             return true;
         }
@@ -379,8 +404,8 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
             id: NEXT_PRESS_ID.fetch_add(1, Ordering::Relaxed),
             down_at: timestamp,
         };
-        if vk == VK_RIGHT_ALT {
-            let capture = arm_alt_hold(new_press(), keys);
+        if matches!(vk, VK_RIGHT_ALT | VK_RIGHT_SHIFT) {
+            let capture = arm_modifier_hold(new_press(), keys);
             if capture {
                 key.set(Some(HotkeyDown::Captured(None)));
             }
@@ -414,7 +439,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
             let active = mirror() != MIRROR_IDLE || PENDING_KEYS.load(Ordering::SeqCst) > 0;
             if vk == VIRTUAL_KEY(0x0D).0 as u32 {
-                let (swallow, send) = capture_press(&ENTER_HELD, &ENTER_CAPTURED, is_down, active);
+                let shift_enter = HOTKEY.load(Ordering::SeqCst) as u32 & 0xffff == VK_RIGHT_SHIFT
+                    && HOTKEY_KEYS.with(|keys| keys[VK_RIGHT_SHIFT as usize].get().is_some());
+                let (swallow, send) = capture_press(
+                    &ENTER_HELD,
+                    &ENTER_CAPTURED,
+                    is_down,
+                    active && !shift_enter,
+                );
                 if send {
                     if let Some(sender) = SENDER.get() {
                         let _ = sender.send(KeyEvent::Enter);

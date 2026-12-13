@@ -35,6 +35,7 @@ pub const EXAMPLE_TOML: &str = r#"# speech.cpp の speech.exe。空なら %LOCAL
 speech_exe = ""
 # 認識モデル。speech.cpp のモデル名か .gguf のパス。名前なら初回に自動で取得する
 model = "haas-ja-v1.0:q4_k"
+# "RShift" は右 Shift 単独の 250ms 長押しで録音、離して確定。文字入力との併用時は取り消す
 # "LCtrl+RAlt" は左 Ctrl を先に押して右 Alt を 250ms 長押し。両方離して確定
 # "RAlt" は右 Alt 単独の 250ms 長押しで録音、離して確定
 hotkey = "F8"
@@ -678,6 +679,7 @@ pub const MOD_CTRL: u8 = 1;
 pub const MOD_ALT: u8 = 2;
 pub const MOD_SHIFT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
+pub const VK_RIGHT_SHIFT: u32 = 0xA1;
 pub const VK_RIGHT_ALT: u32 = 0xA5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -686,7 +688,7 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
-/// "F8"、"Ctrl+Alt+J"、"RAlt"、"LCtrl+RAlt" の形を読む。
+/// "F8"、"Ctrl+Alt+J"、"RShift"、"RAlt"、"LCtrl+RAlt" の形を読む。
 /// マウスの設定アプリは修飾キー付きの組み合わせしか割り当てられないことがある。
 pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
     let mut mods = 0u8;
@@ -707,13 +709,22 @@ pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
         }
     }
     let vk = vk?;
-    if (left_ctrl && vk != VK_RIGHT_ALT) || (vk == VK_RIGHT_ALT && !matches!(mods, 0 | MOD_CTRL)) {
+    if (left_ctrl && vk != VK_RIGHT_ALT)
+        || (vk == VK_RIGHT_ALT && !matches!(mods, 0 | MOD_CTRL))
+        || (vk == VK_RIGHT_SHIFT && mods != 0)
+    {
         return None;
     }
     Some(Hotkey { mods, vk })
 }
 
 fn parse_key(key: &str) -> Option<u32> {
+    if matches!(
+        key,
+        "RSHIFT" | "RIGHTSHIFT" | "SHIFTRIGHT" | "右SHIFT" | "右シフト"
+    ) {
+        return Some(VK_RIGHT_SHIFT);
+    }
     if matches!(key, "RALT" | "RIGHTALT" | "ALTRIGHT" | "右ALT") {
         return Some(VK_RIGHT_ALT);
     }
@@ -1091,6 +1102,30 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+J+K"), None);
         assert_eq!(parse_hotkey("Hyper+J"), None);
         assert_eq!(parse_hotkey(""), None);
+    }
+
+    #[test]
+    fn right_shift_is_a_standalone_hold_and_not_an_ordinary_modifier() {
+        let expected = Some(Hotkey { mods: 0, vk: 0xA1 });
+        for name in [
+            "RShift",
+            " rightShift ",
+            "shiftRight",
+            "右Shift",
+            "右シフト",
+        ] {
+            assert_eq!(parse_hotkey(name), expected, "{name}");
+        }
+        for name in ["Shift", "LShift", "Ctrl+RShift", "RShift+A", "Alt+右Shift"] {
+            assert_eq!(parse_hotkey(name), None, "{name}");
+        }
+        assert_eq!(
+            parse_hotkey("Shift+A"),
+            Some(Hotkey {
+                mods: MOD_SHIFT,
+                vk: 0x41
+            })
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
@@ -359,16 +359,18 @@ fn key_press(vk: u16) {
 }
 
 fn send_key_events<const N: usize>(vk: u16, key_up: [bool; N]) {
-    let flags = if matches!(vk, 0xA3 | 0xA5) {
-        KEYEVENTF_EXTENDEDKEY
-    } else {
-        Default::default()
+    let (virtual_key, scan, flags) = match vk {
+        0xA0 => (0, 0x2a, KEYEVENTF_SCANCODE),
+        0xA1 => (0, 0x36, KEYEVENTF_SCANCODE),
+        0xA3 | 0xA5 => (vk, 0, KEYEVENTF_EXTENDEDKEY),
+        _ => (vk, 0, Default::default()),
     };
     let keys = key_up.map(|up| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
+                wVk: VIRTUAL_KEY(virtual_key),
+                wScan: scan,
                 dwFlags: if up { flags | KEYEVENTF_KEYUP } else { flags },
                 ..Default::default()
             },
@@ -498,7 +500,20 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     println!(
         "core_e2e: short tap, Alt alone, Alt first, right Ctrl and interrupted chord stayed idle"
     );
-    let mut expected = String::from("前置き:");
+    let right_shift = config::parse_hotkey("RShift").unwrap();
+    hook::set_hotkey(Some(right_shift), true);
+    key_press(0xA1);
+    expect_idle();
+    send_key_events(0xA0, [false]);
+    expect_idle();
+    send_key_events(0xA0, [true]);
+    send_key_events(0xA1, [false]);
+    key_press(0x41);
+    expect_idle();
+    send_key_events(0xA1, [true]);
+    let mut expected = String::from("前置き:A");
+    assert_eq!(target.text(), expected);
+    println!("core_e2e: short right Shift and held left Shift stayed idle, right Shift+A typed A");
     for (index, text) in [
         "音声入力テスト😀",
         "次の文章",
@@ -507,17 +522,20 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         "右Altから離す",
         "左Ctrlから離す",
         "右Alt単独",
+        "右Shift単独",
     ]
     .into_iter()
     .enumerate()
     {
         let chord = matches!(index, 4 | 5);
-        let alt = chord || index == 6;
-        app.cfg.hold_to_talk = index != 0 && !alt;
+        let modifier = index >= 4;
+        app.cfg.hold_to_talk = index != 0 && !modifier;
         let binding = if chord {
             ctrl_alt
-        } else if alt {
+        } else if index == 6 {
             config::parse_hotkey("RAlt").unwrap()
+        } else if index == 7 {
+            right_shift
         } else {
             hotkey
         };
@@ -530,12 +548,12 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_ne!(captured.process_id(), std::process::id());
         let samples = [vec![0.0; 3200], vec![0.3; 6400]].concat();
         app.fixture_recorder = Some(Recorder::fixture(16000, samples));
-        let held = index != 1 && !alt;
-        if alt {
+        let held = index != 1 && !modifier;
+        if modifier {
             if chord {
                 send_key_events(0xA2, [false]);
             }
-            send_key_events(0xA5, [false]);
+            send_key_events(binding.vk as u16, [false]);
         } else if held {
             send_key_events(0x77, [false]);
         } else {
@@ -565,12 +583,12 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             pump(app, &key_rx);
             assert_eq!(app.state, State::Recording);
             send_key_events(second, [true]);
-        } else if alt {
-            send_key_events(0xA5, [true]);
+        } else if modifier {
+            send_key_events(binding.vk as u16, [true]);
         } else if held {
             send_key_events(0x77, [false, true]);
         }
-        if !alt && index != 2 {
+        if !modifier && index != 2 {
             key_press(0x0D);
         }
         wait_for(app, &key_rx, "commit to request recognition", |_| {
@@ -619,7 +637,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
                 request_elapsed.as_micros(),
                 commit_started.elapsed().as_micros()
             );
-        } else if alt {
+        } else if modifier {
             println!(
                 "core_e2e: {text}, release to observed EDIT text {} us",
                 commit_started.elapsed().as_micros()
@@ -664,6 +682,26 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         );
         assert_eq!(target.text(), expected, "Copying must not insert again");
     }
+    hook::set_hotkey(Some(right_shift), true);
+    let before_typing = sent.lock().unwrap().len();
+    app.fixture_recorder = Some(Recorder::fixture(16000, vec![0.3; 9600]));
+    send_key_events(0xA1, [false]);
+    wait_for(app, &key_rx, "right Shift hold", |app| {
+        app.state == State::Recording
+    });
+    key_press(0x42);
+    send_key_events(0xA1, [true]);
+    expected.push('B');
+    wait_for(app, &key_rx, "shifted letter to cancel recording", |app| {
+        app.state == State::Idle && target.text() == expected
+    });
+    let new_requests = sent.lock().unwrap();
+    assert!(!new_requests[before_typing..].lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["type"] == "transcribe")
+    }));
+    drop(new_requests);
+    assert_eq!(app.recoveries.count(), 0);
+    println!("core_e2e: right Shift+B after recording began typed B without transcription");
     hook::set_hotkey(Some(hotkey), true);
     let text = "publication lock must not deliver this text";
     let seeded_clipboard = "original clipboard before publication lock";

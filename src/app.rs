@@ -775,12 +775,18 @@ impl App {
     }
 
     fn release_recording_hotkey(&mut self, press: hook::HotkeyPress) {
-        if self.recording_press != Some(press.id()) || !press.is_current() {
+        if press.is_current() {
+            self.finish_recording_hotkey(press.id(), Event::Enter);
+        }
+    }
+
+    fn finish_recording_hotkey(&mut self, id: u64, event: Event) {
+        if self.recording_press != Some(id) {
             return;
         }
         self.recording_press = None;
         if self.state.is_recording() {
-            self.dispatch(Event::Enter);
+            self.dispatch(event);
         } else if self.start_requested {
             self.start_requested = false;
             self.sync_mirror();
@@ -1431,6 +1437,9 @@ impl App {
                     hook::acknowledge_hotkey();
                 }
                 hook::KeyEvent::HotkeyReleased(press) => self.release_recording_hotkey(press),
+                hook::KeyEvent::HotkeyInterrupted(id) => {
+                    self.finish_recording_hotkey(id, Event::Esc)
+                }
                 hook::KeyEvent::Enter => self.dispatch(Event::Enter),
                 hook::KeyEvent::Esc => self.dispatch(Event::Esc),
             }
@@ -3752,6 +3761,32 @@ mod flow_tests {
                 raw_requested: false
             }
         );
+    }
+
+    #[test]
+    fn typing_after_shift_hold_cancels_only_its_recording_and_never_commits_on_release() {
+        let press = hook::HotkeyPress::fixture();
+        let mut app = test_app();
+        app.set_state(State::Recording);
+        app.recording_press = Some(press.id());
+        app.finish_recording_hotkey(hook::HotkeyPress::fixture().id(), Event::Esc);
+        assert_eq!(app.state, State::Recording);
+        app.finish_recording_hotkey(press.id(), Event::Esc);
+        app.release_recording_hotkey(press);
+        assert_eq!(app.state, State::Idle);
+        assert!(app.recording_press.is_none());
+    }
+
+    #[test]
+    fn shift_shortcut_cancels_the_queued_start_without_discarding_the_previous_paste() {
+        let press = hook::HotkeyPress::fixture();
+        let mut app = recording_request_app();
+        queue_recording_request(&mut app);
+        app.recording_press = Some(press.id());
+        app.finish_recording_hotkey(press.id(), Event::Esc);
+        assert!(!app.start_requested);
+        assert!(app.pending_paste.is_some());
+        assert!(app.recording_press.is_none());
     }
 
     #[test]
