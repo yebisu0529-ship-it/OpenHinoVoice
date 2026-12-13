@@ -636,7 +636,7 @@ fn check_target(expected: PasteTarget) -> Result<(), String> {
     Ok(())
 }
 
-fn no_modifiers_pressed() -> bool {
+pub(crate) fn no_modifiers_pressed() -> bool {
     // Modifiers could turn input into a shortcut, particularly if the user is still holding
     // the start hotkey. Never synthesize text while Ctrl/Alt/Shift/Win are depressed.
     [0x10, 0x11, 0x12, 0x5B, 0x5C]

@@ -10,8 +10,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW,
-    SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_XBUTTONDOWN,
 };
 
 const HOLD_MS: u32 = 250;
@@ -20,7 +22,7 @@ const VK_RIGHT_CTRL: u32 = 0xA3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
-    Hotkey(Option<u64>),
+    Hotkey(Option<HotkeyPress>),
     HotkeyReleased(HotkeyPress),
     HotkeyInterrupted(u64),
     Enter,
@@ -49,6 +51,10 @@ impl HotkeyPress {
 
     fn vk(self) -> u32 {
         self.settings as u32 & 0xffff
+    }
+
+    pub fn is_right_shift(self) -> bool {
+        self.vk() == VK_RIGHT_SHIFT
     }
 
     fn needs_left_ctrl(self) -> bool {
@@ -95,6 +101,7 @@ static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static HOTKEY_KEYS: KeyStates = const { [const { Cell::new(None) }; 256] };
     static MODIFIER_HOLD: Cell<Option<ModifierHold>> = const { Cell::new(None) };
+    static SHIFT_MOUSE: Cell<Option<HHOOK>> = const { Cell::new(None) };
 }
 // A held Enter produces repeated WM_KEYDOWN messages. Only its first physical
 // press may advance Recording -> Recognizing or request raw text.
@@ -192,9 +199,7 @@ pub fn install(sender: Sender<KeyEvent>, hotkey: Hotkey, hold_to_talk: bool) -> 
                             DispatchMessageW(&message);
                         }
                     }
-                    if let Some(ModifierHold::Waiting(_, timer)) = MODIFIER_HOLD.take() {
-                        let _ = KillTimer(None, timer);
-                    }
+                    clear_modifier_hold();
                     let _ = UnhookWindowsHookEx(hook);
                 }
                 Err(error) => {
@@ -259,10 +264,7 @@ fn notify_start(press: Option<HotkeyPress>) -> bool {
     };
     // 本体が開始を処理する前の Enter/Esc も同じ録音の操作として捕捉する。
     PENDING_KEYS.fetch_add(1, Ordering::SeqCst);
-    if sender
-        .send(KeyEvent::Hotkey(press.map(HotkeyPress::id)))
-        .is_err()
-    {
+    if sender.send(KeyEvent::Hotkey(press)).is_err() {
         acknowledge_hotkey();
         return false;
     }
@@ -275,6 +277,42 @@ fn notify_key_event(event: KeyEvent) {
         let _ = sender.send(event);
     }
     wake_resident();
+}
+
+fn clear_modifier_hold() {
+    if let Some(ModifierHold::Waiting(_, timer)) = MODIFIER_HOLD.take() {
+        unsafe {
+            let _ = KillTimer(None, timer);
+        }
+    }
+    if let Some(hook) = SHIFT_MOUSE.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+fn interrupts_shift_hold(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    )
+}
+
+unsafe extern "system" fn shift_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && interrupts_shift_hold(wparam.0 as u32) {
+        let hold = MODIFIER_HOLD.get();
+        clear_modifier_hold();
+        if let Some(ModifierHold::Recording(press)) = hold {
+            notify_key_event(KeyEvent::HotkeyInterrupted(press.id()));
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
 }
 
 fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
@@ -295,8 +333,23 @@ fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
         return false;
     }
     if MODIFIER_HOLD.get().is_none() {
+        if press.is_right_shift() {
+            if [0x01, 0x02, 0x04, 0x05, 0x06]
+                .into_iter()
+                .any(|button| unsafe { GetAsyncKeyState(button) } < 0)
+            {
+                return false;
+            }
+            let Ok(mouse) =
+                (unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(shift_mouse_proc), None, 0) })
+            else {
+                return false;
+            };
+            SHIFT_MOUSE.set(Some(mouse));
+        }
         let timer = unsafe { SetTimer(None, 0, HOLD_MS, None) };
         if timer == 0 {
+            clear_modifier_hold();
             return false;
         }
         MODIFIER_HOLD.set(Some(ModifierHold::Waiting(press, timer)));
@@ -324,10 +377,11 @@ fn start_modifier_hold(timer: usize, now: u32) {
         MOD_ALT
     };
     if !press.is_current()
-        || preview_blocked()
+        || (preview_blocked() && !press.is_right_shift())
         || unsafe { current_mods() } != expected_mods
         || !notify_start(Some(press))
     {
+        clear_modifier_hold();
         return;
     }
     MODIFIER_HOLD.set(Some(ModifierHold::Recording(press)));
@@ -338,19 +392,16 @@ fn start_modifier_hold(timer: usize, now: u32) {
 
 fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
     match MODIFIER_HOLD.get() {
-        Some(ModifierHold::Waiting(press, timer)) => {
+        Some(ModifierHold::Waiting(press, _)) => {
             let member = vk == press.vk() || (vk == VK_LEFT_CTRL && press.needs_left_ctrl());
             if is_down != member {
-                MODIFIER_HOLD.set(None);
-                unsafe {
-                    let _ = KillTimer(None, timer);
-                }
+                clear_modifier_hold();
             }
         }
         Some(ModifierHold::Recording(press))
             if press.vk() == VK_RIGHT_SHIFT && is_down && vk != VK_RIGHT_SHIFT =>
         {
-            MODIFIER_HOLD.set(None);
+            clear_modifier_hold();
             if vk != 0x1B {
                 notify_key_event(KeyEvent::HotkeyInterrupted(press.id()));
             }
@@ -366,7 +417,7 @@ fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
                 vk == press.vk()
             };
             if finished {
-                MODIFIER_HOLD.set(None);
+                clear_modifier_hold();
                 notify_key_event(KeyEvent::HotkeyReleased(press));
             }
         }
@@ -478,6 +529,23 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_and_scrolling_cancel_shift_but_pointer_motion_does_not() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
+        for message in [
+            WM_LBUTTONDOWN,
+            WM_RBUTTONDOWN,
+            WM_MBUTTONDOWN,
+            WM_XBUTTONDOWN,
+            WM_MOUSEWHEEL,
+            WM_MOUSEHWHEEL,
+        ] {
+            assert!(interrupts_shift_hold(message));
+        }
+        assert!(!interrupts_shift_hold(WM_MOUSEMOVE));
+        assert!(!interrupts_shift_hold(WM_LBUTTONUP));
+    }
 
     #[test]
     fn hotkey_release_uses_the_250_ms_boundary_across_timestamp_wrap() {

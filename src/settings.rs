@@ -19,7 +19,11 @@ use eframe::egui::{self, Color32, RichText};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::Accessibility::FILTERKEYS;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, SystemParametersInfoW, FKF_HOTKEYACTIVE,
+    SPI_GETFILTERKEYS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+};
 
 const HINOMARU_RED: Color32 = Color32::from_rgb(188, 0, 45);
 const OK_GREEN: Color32 = Color32::from_rgb(40, 140, 70);
@@ -37,6 +41,39 @@ fn modifier_hold_help(key: config::Hotkey) -> Option<&'static str> {
     } else {
         "右 Alt を単独で 250 ミリ秒長押しすると録音が始まります。話し終えたらキーを離して確定します。"
     })
+}
+
+fn filter_keys_hotkey_active(flags: u32) -> bool {
+    flags & FKF_HOTKEYACTIVE != 0
+}
+
+fn filter_keys_shortcut_enabled() -> bool {
+    let mut filter_keys = FILTERKEYS {
+        cbSize: std::mem::size_of::<FILTERKEYS>() as u32,
+        ..Default::default()
+    };
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETFILTERKEYS,
+            filter_keys.cbSize,
+            Some((&mut filter_keys as *mut FILTERKEYS).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.is_ok() && filter_keys_hotkey_active(filter_keys.dwFlags)
+}
+
+#[cfg(test)]
+#[test]
+fn filter_keys_warning_uses_the_shortcut_flag() {
+    use windows::Win32::UI::WindowsAndMessaging::FKF_FILTERKEYSON;
+
+    assert!(!filter_keys_hotkey_active(0));
+    assert!(!filter_keys_hotkey_active(FKF_FILTERKEYSON));
+    assert!(filter_keys_hotkey_active(FKF_HOTKEYACTIVE));
+    assert!(filter_keys_hotkey_active(
+        FKF_HOTKEYACTIVE | FKF_FILTERKEYSON
+    ));
 }
 
 const ASR_MODELS: [(&str, &str); 4] = [
@@ -1467,6 +1504,14 @@ impl Settings {
                             "マウスのボタンに割り当てるときは、同じ組み合わせを設定アプリにも入れます",
                         );
                         hint(ui, "右 Shift の長押しには RShift を指定します。右 Alt には LCtrl+RAlt または RAlt を指定できます。");
+                    }
+                    if hotkey.is_some_and(|key| key.vk == config::VK_RIGHT_SHIFT)
+                        && filter_keys_shortcut_enabled()
+                    {
+                        ui.colored_label(
+                            HINOMARU_RED,
+                            "Windows のフィルター キーのショートカットが有効です。右 Shift を長く押すと録音に干渉する場合があります。",
+                        );
                     }
                     hold_help
                 })

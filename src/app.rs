@@ -25,6 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
 };
 
+mod next_hold;
+
 // 10 minutes at 96 kHz mono PCM16 is 115.2 MB. Higher sample rates can hit the cap early.
 // 区間認識では、この上限は「まだ結果が出ていない区間の合計」に対して数える
 const MAX_RECORDING_PCM_BYTES: usize = 128 * 1024 * 1024;
@@ -472,6 +474,7 @@ struct App {
     quit_started: Option<Instant>,
     start_requested: bool,
     recording_press: Option<u64>,
+    next_hold: Option<next_hold::NextHold>,
     paste_notice: Option<OverlayKind>,
 }
 
@@ -541,6 +544,7 @@ impl App {
             quit_started: None,
             start_requested: false,
             recording_press: None,
+            next_hold: None,
             paste_notice: None,
         }
     }
@@ -674,7 +678,7 @@ impl App {
             if !partial.is_empty() {
                 replay.first_partial_at.get_or_insert_with(Instant::now);
             }
-        } else {
+        } else if !self.capturing_next() {
             overlay::set_caption(&self.session.confirmed_text, partial);
         }
     }
@@ -696,18 +700,19 @@ impl App {
                 && self.pending_paste.is_none()
                 && self.paste_transaction.is_none()
                 && !self.start_requested
+                && self.next_hold.is_none()
                 && self.quit_started.is_none(),
         );
-        hook::set_mirror(
-            if self.pending_paste.is_some()
-                || self.paste_transaction.is_some()
-                || self.start_requested
-            {
-                hook::MIRROR_FORMATTING
-            } else {
-                mirror_of(&self.state)
-            },
-        );
+        hook::set_mirror(if self.capturing_next() {
+            hook::MIRROR_RECORDING
+        } else if self.pending_paste.is_some()
+            || self.paste_transaction.is_some()
+            || self.start_requested
+        {
+            hook::MIRROR_FORMATTING
+        } else {
+            mirror_of(&self.state)
+        });
     }
 
     fn request_recording(&mut self, probe: impl FnOnce(Duration) -> uia::SelectionProbe) {
@@ -775,12 +780,29 @@ impl App {
     }
 
     fn release_recording_hotkey(&mut self, press: hook::HotkeyPress) {
+        if self
+            .next_hold
+            .as_ref()
+            .is_some_and(|next| next.press.id() == press.id())
+        {
+            self.drain_next_hold(true);
+            return;
+        }
         if press.is_current() {
             self.finish_recording_hotkey(press.id(), Event::Enter);
         }
     }
 
     fn finish_recording_hotkey(&mut self, id: u64, event: Event) {
+        if matches!(event, Event::Esc)
+            && self
+                .next_hold
+                .as_ref()
+                .is_some_and(|next| next.press.id() == id)
+        {
+            self.discard_next_hold();
+            return;
+        }
         if self.recording_press != Some(id) {
             return;
         }
@@ -990,6 +1012,11 @@ impl App {
                     }
                     self.session.sample_rate = replay.sample_rate;
                     self.session.segmenter = segment::Segmenter::new(replay.sample_rate);
+                } else if let Some(next) = self.next_hold.take() {
+                    if let Err(message) = next.attach(&mut self.session) {
+                        self.fail_session(message);
+                        return false;
+                    }
                 } else {
                     sound::stop();
                     match self.start_recorder() {
@@ -1231,7 +1258,10 @@ impl App {
             Action::HideOverlay => {
                 // 貼付失敗直後の Error が後続 HideOverlay に消されないよう、
                 // 一時通知が表示中なら期限満了まで維持する。
-                if self.transient_until.is_none() && self.pending_paste.is_none() {
+                if self.transient_until.is_none()
+                    && self.pending_paste.is_none()
+                    && !self.capturing_next()
+                {
                     overlay::hide();
                 }
             }
@@ -1283,6 +1313,7 @@ impl App {
     }
 
     fn tick_output(&mut self, now: Instant) {
+        self.drain_next_hold(false);
         let recoverable_before = self.recoveries.count();
         self.recoveries.tick(hook::wake_resident);
         if self.recoveries.count() > recoverable_before {
@@ -1307,8 +1338,10 @@ impl App {
             }
         }
         if self.paste_transaction.is_none()
+            && !self.capturing_next()
             && self.pending_paste.as_ref().is_some_and(|pending| {
-                self.recoveries.ready(pending.recovery_id) || pending.deadline <= now
+                pending.deadline <= now
+                    || (self.recoveries.ready(pending.recovery_id) && paste::no_modifiers_pressed())
             })
         {
             let pending = self.pending_paste.take().unwrap();
@@ -1354,6 +1387,7 @@ impl App {
             .take();
         if let Some((generation, text)) = delta {
             if self.cfg.live_caption
+                && !self.capturing_next()
                 && self
                     .format_generation
                     .accepts(generation, matches!(self.state, State::Formatting { .. }))
@@ -1361,6 +1395,7 @@ impl App {
                 overlay::set_caption(&text, "");
             }
         }
+        self.resume_next_hold();
         self.resume_requested_recording(uia::probe_selected_text);
         self.sync_mirror();
     }
@@ -1372,6 +1407,7 @@ impl App {
     fn exit_ready(&mut self, now: Instant) -> bool {
         if self.quit_started.is_none() {
             self.quit_started = Some(now);
+            self.next_hold = None;
             self.start_requested = false;
             self.format_generation.invalidate();
             if let Some(pending) = self.pending_paste.take() {
@@ -1429,10 +1465,19 @@ impl App {
         while let Ok(key) = keys.try_recv() {
             match key {
                 hook::KeyEvent::Hotkey(press) => {
+                    let busy = self.next_hold.is_some()
+                        || !matches!(self.state, State::Idle)
+                        || self.pending_paste.is_some()
+                        || self.paste_transaction.is_some();
+                    if let Some(hold) = press.filter(|hold| busy && hold.is_right_shift()) {
+                        self.begin_next_hold(hold);
+                        hook::acknowledge_hotkey();
+                        continue;
+                    }
                     let can_start = matches!(self.state, State::Idle) && !self.start_requested;
                     self.request_recording(uia::probe_selected_text);
                     if can_start && (self.state.is_recording() || self.start_requested) {
-                        self.recording_press = press;
+                        self.recording_press = press.map(hook::HotkeyPress::id);
                     }
                     hook::acknowledge_hotkey();
                 }
@@ -1441,6 +1486,7 @@ impl App {
                     self.finish_recording_hotkey(id, Event::Esc)
                 }
                 hook::KeyEvent::Enter => self.dispatch(Event::Enter),
+                hook::KeyEvent::Esc if self.next_hold.is_some() => self.discard_next_hold(),
                 hook::KeyEvent::Esc => self.dispatch(Event::Esc),
             }
         }
@@ -1477,9 +1523,15 @@ impl App {
         display_deadlines: [Option<Instant>; 2],
     ) -> Duration {
         let mut wait = idle_sleep_duration(&self.state, false, animated);
+        if self.pending_paste.is_some() || self.capturing_next() {
+            wait = wait.min(Duration::from_millis(10));
+        }
         for deadline in [
             self.transient_until,
-            self.pending_paste.as_ref().map(|p| p.deadline),
+            self.pending_paste
+                .as_ref()
+                .filter(|_| !self.capturing_next())
+                .map(|p| p.deadline),
             self.paste_transaction.as_ref().map(|p| p.deadline()),
             self.quit_started
                 .map(|at| at + Duration::from_secs(5))
@@ -1528,6 +1580,9 @@ impl App {
     }
 
     fn show_overlay(&mut self, kind: OverlayKind) {
+        if self.capturing_next() {
+            return;
+        }
         if self.transient_until.is_some()
             && matches!(
                 &kind,
@@ -2077,7 +2132,9 @@ impl App {
             FormatOutcome::EditDone { text, .. } => self.dispatch(Event::EditFormatDone { text }),
             FormatOutcome::Failed { reason, .. } => self.dispatch(Event::FormatFailed { reason }),
             FormatOutcome::Retrying { attempt, .. } => {
-                overlay::show(formatting_mode(&self.state, Some(attempt)));
+                if !self.capturing_next() {
+                    overlay::show(formatting_mode(&self.state, Some(attempt)));
+                }
             }
         }
     }
@@ -3720,6 +3777,7 @@ mod flow_tests {
             quit_started: None,
             start_requested: false,
             recording_press: None,
+            next_hold: None,
             paste_notice: None,
         }
     }

@@ -8,8 +8,9 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
+    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
@@ -358,6 +359,23 @@ fn key_press(vk: u16) {
     send_key_events(vk, [false, true]);
 }
 
+fn wheel() {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_WHEEL,
+                mouseData: 120,
+                ..Default::default()
+            },
+        },
+    };
+    assert_eq!(
+        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) },
+        1
+    );
+}
+
 fn send_key_events<const N: usize>(vk: u16, key_up: [bool; N]) {
     let (virtual_key, scan, flags) = match vk {
         0xA0 => (0, 0x2a, KEYEVENTF_SCANCODE),
@@ -504,6 +522,11 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     hook::set_hotkey(Some(right_shift), true);
     key_press(0xA1);
     expect_idle();
+    send_key_events(0xA1, [false]);
+    wheel();
+    expect_idle();
+    send_key_events(0xA1, [true]);
+    println!("core_e2e: right Shift+wheel stayed idle");
     send_key_events(0xA0, [false]);
     expect_idle();
     send_key_events(0xA0, [true]);
@@ -683,6 +706,97 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_eq!(target.text(), expected, "Copying must not insert again");
     }
     hook::set_hotkey(Some(right_shift), true);
+    let original = clipboard_text(owner.0);
+    let previous = "先に確定した文。";
+    let following = "続けて録音した文。";
+    let id = app.recoveries.reserve(false).unwrap();
+    app.recoveries.update_raw(id, previous.into());
+    app.session.recovery_id = Some(id);
+    app.session.paste_target = Some(paste::capture_target().unwrap());
+    app.set_state(State::Formatting {
+        raw: previous.into(),
+    });
+    let generation = app.format_generation.start();
+    let before_follow = sent.lock().unwrap().len();
+    app.fixture_recorder = Some(Recorder::fixture(16000, vec![0.3; 9600]));
+    send_key_events(0xA1, [false]);
+    wait_for(
+        app,
+        &key_rx,
+        "next hold during formatting",
+        App::capturing_next,
+    );
+    wheel();
+    wait_for(app, &key_rx, "mouse cancels only the next hold", |app| {
+        app.next_hold.is_none()
+    });
+    send_key_events(0xA1, [true]);
+    assert!(matches!(app.state, State::Formatting { .. }));
+    assert_eq!(target.text(), expected);
+    assert_eq!(sent.lock().unwrap().len(), before_follow);
+    println!("core_e2e: wheel during the next hold kept the previous result intact");
+
+    app.fixture_recorder = Some(Recorder::fixture(
+        16000,
+        [vec![0.0; 3200], vec![0.3; 6400]].concat(),
+    ));
+    send_key_events(0xA1, [false]);
+    wait_for(
+        app,
+        &key_rx,
+        "second microphone capture",
+        App::capturing_next,
+    );
+    app.receive_format(FormatOutcome::Done {
+        generation,
+        text: previous.into(),
+        fallback_chunks: 0,
+    });
+    pump(app, &key_rx);
+    assert!(app.pending_paste.is_some());
+    assert!(app.paste_transaction.is_none());
+    assert_eq!(target.text(), expected);
+    assert_eq!(clipboard_text(owner.0), original);
+    send_key_events(0xA1, [true]);
+    expected.push_str(previous);
+    wait_for(
+        app,
+        &key_rx,
+        "first insertion and next audio request",
+        |app| {
+            matches!(app.state, State::Recognizing { .. })
+                && target.text() == expected
+                && sent.lock().unwrap()[before_follow..].lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|v| v["type"] == "transcribe" && v["id"] == "s0")
+                })
+        },
+    );
+    assert!(app.next_hold.is_none());
+    assert!(app.fixture_recorder.is_none());
+    terminals
+        .send(
+            serde_json::json!({"type":"end", "id":"s0", "text":following, "stop":"complete"})
+                .to_string(),
+        )
+        .unwrap();
+    expected.push_str(following);
+    wait_for(
+        app,
+        &key_rx,
+        "two ordered inserts and clipboard restoration",
+        |app| {
+            app.state == State::Idle
+                && app.pending_paste.is_none()
+                && app.paste_transaction.is_none()
+                && target.text() == expected
+        },
+    );
+    assert_eq!(clipboard_text(owner.0), original);
+    assert_eq!(app.recoveries.count(), 0);
+    println!(
+        "core_e2e: overlapping right Shift dictations inserted in order and restored clipboard"
+    );
     let before_typing = sent.lock().unwrap().len();
     app.fixture_recorder = Some(Recorder::fixture(16000, vec![0.3; 9600]));
     send_key_events(0xA1, [false]);
