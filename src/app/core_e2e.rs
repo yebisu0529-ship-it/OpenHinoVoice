@@ -501,6 +501,9 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         if held {
             std::thread::sleep(Duration::from_millis(275));
             key_press(0x78);
+        }
+        let commit_started = Instant::now();
+        if held {
             send_key_events(0x77, [false, true]);
         }
         if index != 2 {
@@ -523,6 +526,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
                 raw_requested: false
             }
         );
+        let request_elapsed = commit_started.elapsed();
         terminals
             .send(
                 serde_json::json!({"type":"end", "id":"s0", "text":text, "stop":"complete"})
@@ -544,6 +548,13 @@ fn record_enter_pastes_once_and_restores_clipboard() {
                 target.text()
             );
             std::thread::yield_now();
+        }
+        if index == 2 {
+            println!(
+                "core_e2e synthetic audio and ASR, F8 release to request {} us, to observed EDIT text {} us",
+                request_elapsed.as_micros(),
+                commit_started.elapsed().as_micros()
+            );
         }
         let independent_copy = index == 1;
         if independent_copy {

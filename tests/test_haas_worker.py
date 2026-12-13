@@ -129,6 +129,21 @@ class HaasWorkerUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 haas_worker.pcm_s16le_to_16k(pcm_16k, bad_rate)  # type: ignore[arg-type]
 
+    def test_48k_decimation_matches_polyphase_filter_at_the_edges(self) -> None:
+        try:
+            import numpy as np
+            from scipy.signal import resample_poly
+        except ImportError:
+            self.skipTest("Requires the Haas audio dependencies")
+        rng = np.random.default_rng(4816)
+        for n in [1, 2, 3, 60, 61, 62, 16003, 48000]:
+            samples = rng.integers(-32768, 32768, size=n, dtype="<i2")
+            expected = resample_poly(samples.astype(np.float32) / 32768, 1, 3)
+            actual = haas_worker.pcm_s16le_to_16k(samples.tobytes(), 48000)
+            self.assertEqual(actual.dtype, np.float32)
+            self.assertEqual(len(actual), (n + 2) // 3)
+            np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
+
     def test_pcm_s16le_pure_python_fallback_without_numpy(self) -> None:
         pcm_16k = make_pcm_s16le([-32768, 0, 16384, 32767])
         pcm_48k = make_sine_pcm_s16le(48000, 0.05)
@@ -293,6 +308,49 @@ class HaasWorkerUnitTests(unittest.TestCase):
         self.assertEqual(events[1]["type"], "fatal")
         self.assertEqual(events[1]["error"]["code"], "invalid_json")
 
+    def test_turbo_prefers_bf16_and_falls_back_to_fast_cpu(self) -> None:
+        haas = mock.Mock()
+        torch = mock.Mock()
+        fast_cpu = mock.Mock()
+        graph = mock.Mock()
+        modules = {"haas_fast_cpu": fast_cpu, "haas_turbo": graph}
+        torch.cuda.get_device_capability.return_value = (8, 9)
+        with mock.patch.dict(sys.modules, modules):
+            model, mode = haas_worker.load_backend(haas, torch, "model", "turbo")
+            self.assertEqual(mode, "turbo")
+            self.assertIs(model, graph.Turbo.return_value)
+            haas.Haas.load.assert_called_once_with("model", device="cuda:0", dtype=torch.bfloat16)
+            fast_cpu.optimize_cpu.assert_not_called()
+            graph.Turbo.side_effect = RuntimeError("out of memory")
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                fallback, mode = haas_worker.load_backend(haas, torch, "model", "turbo")
+            self.assertEqual(mode, "fast")
+            self.assertIs(fallback, fast_cpu.optimize_cpu.return_value)
+            torch.cuda.empty_cache.assert_called_once()
+            haas.Haas.load.assert_called_with("model", device="cpu", dtype=haas.inference_dtype.return_value)
+            torch.cuda.get_device_capability.return_value = (7, 5)
+            self.assertEqual(haas_worker.load_backend(haas, torch, "model", "turbo")[1], "fast")
+            torch.cuda.is_available.return_value = False
+            self.assertEqual(haas_worker.load_backend(haas, torch, "model", "turbo")[1], "fast")
+            self.assertEqual(haas_worker.load_backend(haas, torch, "model", "fast")[1], "fast")
+            self.assertEqual(graph.Turbo.call_count, 2)
+
+    def test_turbo_cancellation_suppresses_final_and_does_not_start_another_segment(self) -> None:
+        cancelled = threading.Event()
+        model = mock.Mock()
+
+        def recognize(waves, **kwargs):
+            self.assertFalse(kwargs["cancelled"]())
+            cancelled.set()
+            self.assertTrue(kwargs["cancelled"]())
+            return ["must not escape"]
+
+        model.transcribe.side_effect = recognize
+        engine = haas_worker.HaasEngine(model, lambda wave: [wave, wave], mock.Mock(), "turbo")
+        self.assertEqual(engine.transcribe([0.5], cancelled), "")
+        model.transcribe.assert_called_once()
+
+    @mock.patch.dict(os.environ, {"OHV_HAAS_ENGINE": "reference"})
     def test_haas_engine_loads_once_on_cpu_with_8_threads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

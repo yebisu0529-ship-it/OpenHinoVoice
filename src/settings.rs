@@ -1718,7 +1718,7 @@ impl Settings {
                 );
                 hint(
                     ui,
-                    "仮の文字は1秒ごとに更新します。処理が遅いPCではオフにできます。",
+                    "仮の文字は通常1秒ごと、Haas の GPU 高速認識では0.3秒ごとに更新を試みます。",
                 );
                 ui.add_enabled_ui(self.cfg.live_caption, |ui| {
                     ui.horizontal_wrapped(|ui| {

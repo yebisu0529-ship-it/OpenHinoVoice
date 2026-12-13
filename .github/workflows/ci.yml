@@ -60,7 +60,7 @@ jobs:
         run: ./scripts/verify.ps1 -Mode Fast -OutputDir target/qa/ci/fast
       - name: Verify offline Haas profiles and worker protocol without model downloads
         run: |
-          python -I -X utf8 -m py_compile scripts/launch_haas.pyw
+          python -I -X utf8 -m py_compile scripts/launch_haas.pyw scripts/haas_turbo.py scripts/bench_haas.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -X utf8 -m unittest discover -s tests -p 'test_haas_*.py' -v
       - name: Verify the real Windows clipboard contract
@@ -112,8 +112,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path $destination | Out-Null
           Copy-Item -LiteralPath target/release/openhinovoice.exe -Destination "$destination/openhinovoice.exe"
           Copy-Item -LiteralPath target/release/examples/overlay_preview.exe -Destination "$destination/overlay_preview.exe"
-          Copy-Item -LiteralPath scripts/haas_worker.py -Destination "$destination/haas_worker.py"
-          $checksums = foreach ($name in @('openhinovoice.exe', 'overlay_preview.exe', 'haas_worker.py')) {
+          $workerFiles = @('haas_worker.py', 'haas_turbo.py', 'launch_haas.pyw')
+          foreach ($name in $workerFiles) {
+            Copy-Item -LiteralPath "scripts/$name" -Destination "$destination/$name"
+          }
+          $checksums = foreach ($name in (@('openhinovoice.exe', 'overlay_preview.exe') + $workerFiles)) {
             $hash = Get-FileHash -LiteralPath (Join-Path $destination $name) -Algorithm SHA256
             '{0} *{1}' -f $hash.Hash.ToLowerInvariant(), $name
           }

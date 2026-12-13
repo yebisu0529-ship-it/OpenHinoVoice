@@ -8,6 +8,7 @@ import socket
 import sys
 
 HERE = Path(__file__).resolve().parent
+BINARIES = ("openhinovoice.exe", "haas_worker.py", "haas_turbo.py", "launch_haas.pyw")
 DICTATION = """あなたは日本語音声入力のフィルターです。ユーザーの発話をできる限り原文のまま出力します。出力は本文だけです。
 可能な変更は以下の4つだけです。
 1. 「あのー」「えーと」と口ごもった部分を消す。
@@ -41,7 +42,7 @@ def verify_artifact(artifact: Path, revision: str) -> None:
     for line in (artifact / "SHA256SUMS.txt").read_text("utf-8-sig").splitlines():
         digest, name = line.split(" *", 1)
         hashes[name] = digest
-    for name in ("openhinovoice.exe", "haas_worker.py"):
+    for name in BINARIES:
         with (artifact / name).open("rb") as fp:
             if hashes[name] != hashlib.file_digest(fp, "sha256").hexdigest():
                 raise ValueError(f"Checksum mismatch for {name}")
@@ -59,9 +60,10 @@ def profile(model: Path, port: int | None) -> str:
         "live_caption = true",
         "partial_caption = true",
         'caption_position = "caret"',
-        "keep_worker_minutes = 5",
+        "keep_worker_minutes = 60",
         "recovery_history = false",
         "sounds = true",
+        "sound_events = { start = false, stop = false }",
         "volume = 35",
         "edit_mode = " + ("true" if port else "false"),
         "[format]",
@@ -89,10 +91,12 @@ def install(args: argparse.Namespace) -> None:
             raise ValueError("Haas checkpoint checksum mismatch")
     if bool(args.server) != bool(args.gguf):
         raise ValueError("Supply both --server and --gguf, or neither")
+    if args.speculative and not args.server:
+        raise ValueError("--speculative needs --server and --gguf")
     files = [source, args.redux / "haas.py", args.redux / "packing.py",
-             args.artifact / "haas_worker.py", args.artifact / "openhinovoice.exe",
+             *(args.artifact / name for name in BINARIES),
              args.artifact / "build.json", args.artifact / "verification.json",
-             args.artifact / "SHA256SUMS.txt", HERE / "launch_haas.pyw",
+             args.artifact / "SHA256SUMS.txt",
              HERE.parent / "LICENSE", HERE.parent / "THIRD_PARTY_LICENSES.txt"]
     for path in files + [args.redux / "LICENSE"] + ([args.server, args.gguf] if args.server else []):
         if not path.is_file():
@@ -108,7 +112,8 @@ def install(args: argparse.Namespace) -> None:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         profiles["editor"] = port
-        info = dict(server=str(args.server.resolve()), gguf=str(args.gguf.resolve()), port=port)
+        info = dict(server=str(args.server.resolve()), gguf=str(args.gguf.resolve()), port=port,
+                    speculative=args.speculative)
         (dest / "editor.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     for name, port in profiles.items():
         folder = dest / "profiles" / name / "OpenHinoVoice"
@@ -125,4 +130,5 @@ if __name__ == "__main__":
     parser.add_argument("--sha256", default="d213d05ce39b86a345ed165eec036d3620b040c0945ca66508297b98d3b5d84f")
     parser.add_argument("--server", type=Path)
     parser.add_argument("--gguf", type=Path)
+    parser.add_argument("--speculative", action="store_true", help="Use llama-server ngram-simple drafting")
     install(parser.parse_args())

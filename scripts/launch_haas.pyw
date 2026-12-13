@@ -23,7 +23,18 @@ def wait_for_editor(server, address):
         except OSError:
             pass
         time.sleep(0.15)
-    raise RuntimeError("ローカル整形モデルを起動できません。通常の音声入力は「直接入力」から使えます。")
+    raise RuntimeError("ローカル整形モデルを起動できません。通常の音声入力は --editor を外すと使えます。")
+
+
+def editor_command(cfg, address):
+    args = [cfg["server"], "-m", cfg["gguf"], "--alias", "local-editor", "--offline",
+            "--host", "127.0.0.1", "--port", str(cfg["port"]), "--cors-origins", address,
+            "--no-webui", "--no-slots", "--log-disable", "--ctx-size", "8192",
+            "--parallel", "1", "--threads", "6", "--n-gpu-layers", "auto"]
+    if cfg.get("speculative"):
+        args += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "2",
+                 "--spec-ngram-simple-size-m", "16", "--spec-draft-n-max", "16"]
+    return args
 
 
 def start_editor():
@@ -32,10 +43,7 @@ def start_editor():
     address = f"http://127.0.0.1:{port}"
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", port))
-    args = [cfg["server"], "-m", cfg["gguf"], "--alias", "local-editor", "--offline",
-            "--host", "127.0.0.1", "--port", str(port), "--cors-origins", address,
-            "--no-webui", "--no-slots", "--log-disable", "--ctx-size", "8192",
-            "--parallel", "1", "--threads", "6", "--n-gpu-layers", "auto"]
+    args = editor_command(cfg, address)
     env = os.environ.copy()
     env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     server = subprocess.Popen(args, cwd=ROOT, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -54,7 +62,7 @@ def stop_editor(server):
         server.wait(timeout=10)
 
 
-def main(editor=False):
+def main(editor=False, turbo=False):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenMutexW.restype = ctypes.c_void_p
     existing = kernel.OpenMutexW(0x100000, False, r"Local\OpenHinoVoice.Singleton")
@@ -64,7 +72,10 @@ def main(editor=False):
     profile = ROOT / "profiles" / ("editor" if editor else "direct")
     if not (profile / "OpenHinoVoice" / "config.toml").is_file():
         raise RuntimeError("このモードの設定が見つかりません。")
-    app_env = dict(os.environ, APPDATA=str(profile), OHV_PORTABLE="1")
+    app_env = dict(os.environ, APPDATA=str(profile), OHV_PORTABLE="1",
+                   OHV_HAAS_ENGINE="turbo" if turbo else "fast")
+    if turbo:
+        app_env.setdefault("CUDA_VISIBLE_DEVICES", "0")
     server = start_editor() if editor else None
     try:
         subprocess.run([ROOT / "openhinovoice.exe"], cwd=ROOT, env=app_env, check=True,
@@ -75,6 +86,6 @@ def main(editor=False):
 
 if __name__ == "__main__":
     try:
-        main("--editor" in sys.argv)
+        main("--editor" in sys.argv, "--turbo" in sys.argv)
     except Exception as error:
         ctypes.windll.user32.MessageBoxW(None, str(error), "OpenHinoVoice · Haas", 0x30)

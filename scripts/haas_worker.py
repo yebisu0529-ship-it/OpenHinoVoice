@@ -1,4 +1,4 @@
-"""Resident CPU ASR worker implementing OpenHinoVoice / speech.cpp protocol 4 over NDJSON."""
+"""Resident Haas ASR worker implementing OpenHinoVoice / speech.cpp protocol 4 over NDJSON."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import base64
 import binascii
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 import json
 import math
 import os
@@ -16,7 +17,7 @@ import threading
 from typing import Any, Mapping, Protocol, Sequence, TextIO
 
 PROTOCOL_VERSION = 4
-WORKER_VERSION = "haas-cpu-1"
+WORKER_VERSION = "haas-2"
 TARGET_SAMPLE_RATE = 16000
 CPU_THREADS = 8
 MAX_SAMPLE_RATE = 384000
@@ -62,12 +63,13 @@ class NdjsonWriter:
             self._stream.write(line + "\n")
             self._stream.flush()
 
-    def ready(self) -> None:
+    def ready(self, backend: str = "reference") -> None:
         self.send(
             {
                 "type": "ready",
                 "protocol": PROTOCOL_VERSION,
                 "version": WORKER_VERSION,
+                "engine": backend,
             }
         )
 
@@ -142,6 +144,13 @@ def _resample_linear_python(samples: list[float], src_rate: int, dst_rate: int) 
     return out
 
 
+@lru_cache(maxsize=1)
+def _filter_48k():
+    from scipy.signal import firwin
+
+    return firwin(61, 1 / 3, window=("kaiser", 5.0)).astype("float32")
+
+
 def pcm_s16le_to_16k(pcm_le: bytes, sample_rate: int) -> Any:
     """Convert mono s16le bytes at an arbitrary rate into 16kHz float32 samples."""
     if not isinstance(sample_rate, int) or isinstance(sample_rate, bool) or not (1 <= sample_rate <= MAX_SAMPLE_RATE):
@@ -166,7 +175,8 @@ def pcm_s16le_to_16k(pcm_le: bytes, sample_rate: int) -> Any:
         samples = [s / 32768.0 for s in raw]
         return _resample_linear_python(samples, sample_rate, TARGET_SAMPLE_RATE)
 
-    wave = np.frombuffer(pcm_le, dtype="<i2").astype(np.float32) / 32768.0
+    wave = np.frombuffer(pcm_le, dtype="<i2").astype(np.float32)
+    wave *= 1.0 / 32768.0
     if sample_rate == TARGET_SAMPLE_RATE:
         return wave
 
@@ -177,6 +187,10 @@ def pcm_s16le_to_16k(pcm_le: bytes, sample_rate: int) -> Any:
         try:
             from scipy.signal import resample_poly
 
+            if sample_rate == 48000:
+                taps = _filter_48k()
+                frames = np.lib.stride_tricks.sliding_window_view(np.pad(wave, 30), len(taps))
+                return np.einsum("ij,j->i", frames[::3], taps)
             return resample_poly(wave, up, down).astype(np.float32, copy=False)
         except ImportError:
             pass
@@ -189,13 +203,39 @@ def pcm_s16le_to_16k(pcm_le: bytes, sample_rate: int) -> Any:
     return np.interp(x_new, x_old, wave).astype(np.float32, copy=False)
 
 
-class HaasEngine:
-    """Loads a local Haas model once on CPU with fixed thread count."""
+def load_backend(haas, torch, path: str, mode: str):
+    if mode == "turbo" and torch.cuda.is_available():
+        try:
+            if torch.cuda.get_device_capability()[0] >= 8:
+                from haas_turbo import Turbo
 
-    def __init__(self, model: Any, segments_fn: Any, torch_mod: Any) -> None:
+                return Turbo(haas.Haas.load(path, device="cuda:0", dtype=torch.bfloat16)), "turbo"
+        except (ImportError, RuntimeError, MemoryError) as exc:
+            print(f"CUDA initialization failed ({type(exc).__name__}), retrying on CPU", file=sys.stderr)
+        torch.cuda.empty_cache()
+    dtype_fn = getattr(haas, "inference_dtype", None)
+    dtype = dtype_fn("cpu") if callable(dtype_fn) else torch.float32
+    model = haas.Haas.load(path, device="cpu", dtype=dtype)
+    if mode in ("fast", "turbo"):
+        try:
+            from haas_fast_cpu import optimize_cpu
+        except ModuleNotFoundError as exc:
+            if exc.name != "haas_fast_cpu":
+                raise
+            return model, "reference"
+
+        return optimize_cpu(model), "fast"
+    return model, "reference"
+
+
+class HaasEngine:
+    """Owns one local model. Only the inference thread uses its recurrent state."""
+
+    def __init__(self, model: Any, segments_fn: Any, torch_mod: Any, backend: str = "reference") -> None:
         self._model = model
         self._segments_fn = segments_fn
         self._torch = torch_mod
+        self.backend = backend
 
     @classmethod
     def load(
@@ -214,11 +254,13 @@ class HaasEngine:
 
         os.environ.setdefault("OMP_NUM_THREADS", str(threads))
         os.environ.setdefault("MKL_NUM_THREADS", str(threads))
-        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        mode = os.environ.get("OHV_HAAS_ENGINE", "reference")
+        if mode != "turbo":
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
-        haas_dir_str = str(haas_dir)
-        if haas_dir_str not in sys.path:
-            sys.path.insert(0, haas_dir_str)
+        for folder in (str(haas_dir), str(Path(__file__).resolve().parent)):
+            if folder not in sys.path:
+                sys.path.insert(0, folder)
 
         import haas
         import torch
@@ -231,10 +273,8 @@ class HaasEngine:
             pass
 
         torch.set_num_threads(threads)
-        dtype_fn = getattr(haas, "inference_dtype", None)
-        dtype = dtype_fn("cpu") if callable(dtype_fn) else torch.float32
-        model = haas.Haas.load(str(model_path), device="cpu", dtype=dtype)
-        return cls(model=model, segments_fn=haas.segments, torch_mod=torch)
+        model, backend = load_backend(haas, torch, str(model_path), mode)
+        return cls(model, haas.segments, torch, backend)
 
     def transcribe(self, samples_16k: Any, cancel_event: threading.Event) -> str:
         if cancel_event.is_set():
@@ -250,7 +290,10 @@ class HaasEngine:
         for segment in self._segments_fn(wave):
             if cancel_event.is_set():
                 return ""
-            result = self._model.transcribe([segment])
+            if self.backend == "turbo":
+                result = self._model.transcribe([segment], cancelled=cancel_event.is_set)
+            else:
+                result = self._model.transcribe([segment])
             if cancel_event.is_set():
                 return ""
             if result:
@@ -279,7 +322,7 @@ def parse_command(line: str) -> dict[str, Any]:
 
 
 class WorkerSession:
-    """Handles protocol 4 NDJSON commands with decoupled stdin intake and CPU inference."""
+    """Handles protocol 4 NDJSON commands with decoupled stdin intake and inference."""
 
     def __init__(self, engine: Transcriber, writer: NdjsonWriter) -> None:
         self._engine = engine
@@ -498,7 +541,7 @@ def serve_streams(
     writer = NdjsonWriter(stdout)
     session = WorkerSession(engine, writer)
     session.start()
-    writer.ready()
+    writer.ready(getattr(engine, "backend", "reference"))
     fatal = False
     try:
         for line in stdin:

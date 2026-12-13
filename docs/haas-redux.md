@@ -12,25 +12,40 @@ Windows 用の非公式フォークです。押しながら話して離す操作
 
 ## 起動
 
-- **直接入力** は `pythonw launch_haas.pyw`。Haas が CPU の 8 スレッドで音声を認識します。
-- **ローカル整形** は `pythonw launch_haas.pyw --editor`。同じ認識結果をこの PC の llama-server に渡し、言い直しを整えます。GPU が利用できる場合は整形に使います。外部サービスのログインは不要です。
+- **高速入力** は `pythonw -I -X utf8 launch_haas.pyw --turbo`。対応する NVIDIA GPU で認識してそのまま入力します。CUDA が使えない場合やグラフの準備に失敗した場合は CPU に切り替えます。
+- **AI 整形** は `pythonw -I -X utf8 launch_haas.pyw --turbo --editor`。この PC の llama-server に認識結果を渡して言い直しや改行を整えます。文章を選んで指示する編集も使えます。外部サービスのログインは不要です。
+- **CPU 直接入力** は `pythonw -I -X utf8 launch_haas.pyw`。認識に CPU の 8 スレッドを使います。`--editor` だけを付けると認識は CPU、整形は利用可能な GPU または CPU で動きます。
 
 インストール先で実行してください。モードを変える場合は先にタスクトレイから終了してください。プロファイルごとに別の設定を保存します。元の OpenHinoVoice の設定や自動起動の登録は変更しません。直接 exe を開くと通常版の設定になるので、専用ランチャーを使ってください。
 
-初回は録音開始時に認識モデルを読み込み、最後の録音から 5 分間保持します。話している間の字幕はキャレット付近、位置を取得できない場合は画面上部に表示します。語彙ヒントはこのモデルでは使えません。表記を固定する場合は用語辞書の置換を指定してください。どちらのモードも外部通信、入力履歴、使用状況の記録は初期設定でオフです。AI による整形は誤ることがあるため、送信前に内容を確認してください。
+認識モデルは起動時に先読みします。マイクは録音開始時に開きます。先読みの完了時または最後の認識から 60 分間はモデルをメモリに保持します。設定から短縮でき、0 分を選ぶと先読みも停止します。録音の開始音と終了音は初期設定でオフです。開始音をオンにすると、音の回り込みを防ぐため録音の冒頭に短い除外時間が入ります。
+
+話している間の字幕はキャレット付近、位置を取得できない場合は画面上部に表示します。未確定の音声を GPU 高速認識時は最短 300 ms、CPU では最短 1 秒ごとに再認識します。確定処理が優先されます。語彙ヒントはこのモデルでは使えません。表記を固定する場合は用語辞書の置換を指定してください。外部通信、入力履歴、使用状況の記録は初期設定でオフです。AI による整形は誤ることがあるため、送信前に内容を確認してください。
 
 ## 初回準備
 
-このブランチの Windows CI で成功した `windows-release-<SHA>` を展開します。同じコミットのソース、Python 3.11 以降、Haas Redux の手元の実行環境が必要です。Haas の重みと推論コード、整形モデルはこのフォークに含まれません。Haas Redux のフォルダには `haas.py`、`packing.py`、`LICENSE`、`output/haas-ja-ternary.safetensors` が必要です。Python の依存はその環境の requirements に合わせてください。
+このブランチの Windows CI で成功した `windows-release-<SHA>` を展開します。同じコミットのソース、Python 3.11 以降、Haas Redux の手元の実行環境が必要です。Haas の重みとベースの推論コード、整形モデルはこのフォークに含まれません。Haas Redux のフォルダには `haas.py`、`packing.py`、`LICENSE`、`output/haas-ja-ternary.safetensors` が必要です。Python の依存はその環境の requirements に合わせてください。GPU 高速認識には CUDA 版 PyTorch と BF16 に対応する NVIDIA GPU が必要です。未指定の場合、ランチャーは CUDA の先頭の GPU を使用します。
 
 ```powershell
 python -X utf8 scripts/setup_haas.py --artifact .\target\artifact --redux ..\haas-redux --dest .\target\desktop --revision (git rev-parse HEAD)
 Set-Location .\target\desktop
-pythonw launch_haas.pyw
+pythonw -I -X utf8 launch_haas.pyw --turbo
 ```
 
 整形も使う場合はセットアップ時に `--server <llama-server.exe の絶対パス> --gguf <指示応答モデルの GGUF の絶対パス>` を追加します。日本語に対応した Instruct モデルを推奨します。ランチャーは指定した実行ファイルとモデルを参照します。整形用サーバーはループバックだけに接続し、アプリ終了時に停止します。セットアップは既存フォルダを上書きしません。
 
+llama-server が `--spec-type ngram-simple` と `--spec-ngram-simple-size-n` に対応している場合は、セットアップに `--speculative` も追加できます。認識結果に含まれる語句の続きを最大 16 トークンまとめて候補にし、整形モデルが確認します。別の推論モデルのダウンロードはありません。
+
 ## 検証範囲
 
 CI は Rust の検査、モデル不要の Python ワーカーテスト、Windows の実クリップボードと専用の入力欄を使う検査を実行します。入力欄の検査では録音と認識結果にテストデータを使います。マイクの収音品質と実モデルの認識結果は別途端末上で確認する項目です。
+
+GPU 版は 1 発話を 64、144、256、384 フレームのうち最小の収まる長さにそろえ、実際の長さでマスクします。エンコーダーと TDT の 8 ステップずつを CUDA Graphs で実行します。空白では予測器の状態を更新せず、要求ごとに初期状態から開始します。パディングや演算順序による丸めの違いで認識結果が変わる場合があります。三値に圧縮したファイルは読み込み時に展開します。
+
+手元の音声ファイルで、同じ認識結果を繰り返し取得できることと処理時間を確認できます。
+
+```powershell
+python -I -X utf8 scripts/bench_haas.py .\sample.wav --redux ..\haas-redux --rate 48000 --runs 9
+```
+
+`reference` は従来の CPU 実装、`fast` はオプションの CPU 最適化を優先、`turbo` は GPU 優先です。最適化モジュールがない環境では従来の CPU 実装を使います。`backend` に実際に動いた処理系が出ます。各モードの起動時と最初の要求を別計測し、その後の中央値と先頭モードとの文字列一致を出力します。時間には PCM の Base64 化、ワーカーとの通信、16 kHz への変換、認識を含みます。ファイル読み込み、録音、画面表示、AI 整形、貼り付けは含みません。

@@ -65,7 +65,7 @@ sound_events = { start = true, stop = true, done = true, warning = true, error =
 # リアルタイム表示。話している途中の文字と区間の確定を画面の上の帯に出す。
 # 入力欄に入るのは確定後の最終的な文だけ
 live_caption = true
-# 仮の表示。話している途中の音を 1 秒ごとに認識させて帯に出す。処理の遅い PC ではオフにする
+# 仮の表示。話している途中の音を通常 1 秒ごと、Haas GPU では 0.3 秒ごとに認識する
 partial_caption = true
 # 帯の場所。"top"(画面の上端)か "caret"(入力中の位置の近く。取れない画面では上端に出る)
 caption_position = "top"
