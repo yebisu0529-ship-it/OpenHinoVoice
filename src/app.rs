@@ -1341,7 +1341,9 @@ impl App {
             && !self.capturing_next()
             && self.pending_paste.as_ref().is_some_and(|pending| {
                 pending.deadline <= now
-                    || (self.recoveries.ready(pending.recovery_id) && paste::no_modifiers_pressed())
+                    || (self.recoveries.ready(pending.recovery_id)
+                        && !hook::caps_held()
+                        && paste::no_modifiers_pressed())
             })
         {
             let pending = self.pending_paste.take().unwrap();
@@ -1469,7 +1471,7 @@ impl App {
                         || !matches!(self.state, State::Idle)
                         || self.pending_paste.is_some()
                         || self.paste_transaction.is_some();
-                    if let Some(hold) = press.filter(|hold| busy && hold.is_right_shift()) {
+                    if let Some(hold) = press.filter(|hold| busy && hold.is_solo_hold()) {
                         self.begin_next_hold(hold);
                         hook::acknowledge_hotkey();
                         continue;

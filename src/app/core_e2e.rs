@@ -378,6 +378,7 @@ fn wheel() {
 
 fn send_key_events<const N: usize>(vk: u16, key_up: [bool; N]) {
     let (virtual_key, scan, flags) = match vk {
+        0x14 => (0, 0x3a, KEYEVENTF_SCANCODE),
         0xA0 => (0, 0x2a, KEYEVENTF_SCANCODE),
         0xA1 => (0, 0x36, KEYEVENTF_SCANCODE),
         0xA3 | 0xA5 => (vk, 0, KEYEVENTF_EXTENDEDKEY),
@@ -537,6 +538,24 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     let mut expected = String::from("前置き:A");
     assert_eq!(target.text(), expected);
     println!("core_e2e: short right Shift and held left Shift stayed idle, right Shift+A typed A");
+    let caps_lock = config::parse_hotkey("Caps Lock").unwrap();
+    hook::set_hotkey(Some(caps_lock), true);
+    key_press(0x14);
+    expect_idle();
+    assert!(!hook::caps_held());
+    key_press(0x43);
+    expected.push('c');
+    wait_for(app, &key_rx, "Caps Lock tap keeps lowercase typing", |_| {
+        target.text() == expected
+    });
+    send_key_events(0x14, [false]);
+    wheel();
+    expect_idle();
+    send_key_events(0x14, [true]);
+    send_key_events(0xA1, [false]);
+    expect_idle();
+    send_key_events(0xA1, [true]);
+    println!("core_e2e: Caps Lock tap preserved lowercase, wheel cancelled hold, right Shift stayed idle");
     for (index, text) in [
         "音声入力テスト😀",
         "次の文章",
@@ -546,6 +565,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         "左Ctrlから離す",
         "右Alt単独",
         "右Shift単独",
+        "Caps Lockで確定",
     ]
     .into_iter()
     .enumerate()
@@ -559,6 +579,8 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             config::parse_hotkey("RAlt").unwrap()
         } else if index == 7 {
             right_shift
+        } else if index == 8 {
+            caps_lock
         } else {
             hotkey
         };
@@ -587,6 +609,10 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         });
         assert_eq!(app.session.paste_target, Some(captured));
         assert!(app.session.recorder.is_some());
+        if binding == caps_lock {
+            assert!(hook::caps_held());
+            send_key_events(0x14, [false, false]);
+        }
         if index == 3 {
             hook::set_hotkey(Some(config::Hotkey { mods: 0, vk: 0x78 }), true);
             hook::set_hotkey(Some(hotkey), true);
@@ -705,6 +731,16 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         );
         assert_eq!(target.text(), expected, "Copying must not insert again");
     }
+    assert!(!hook::caps_held());
+    key_press(0x44);
+    expected.push('d');
+    wait_for(
+        app,
+        &key_rx,
+        "held Caps Lock keeps lowercase typing",
+        |_| target.text() == expected,
+    );
+    println!("core_e2e: Caps Lock repeats committed once and preserved lowercase");
     hook::set_hotkey(Some(right_shift), true);
     let original = clipboard_text(owner.0);
     let previous = "先に確定した文。";

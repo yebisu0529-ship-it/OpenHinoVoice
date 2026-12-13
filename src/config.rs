@@ -35,6 +35,7 @@ pub const EXAMPLE_TOML: &str = r#"# speech.cpp の speech.exe。空なら %LOCAL
 speech_exe = ""
 # 認識モデル。speech.cpp のモデル名か .gguf のパス。名前なら初回に自動で取得する
 model = "haas-ja-v1.0:q4_k"
+# "CapsLock" は Caps Lock 単独の 250ms 長押しで録音、離して確定。短押しでも大文字ロックは切り替わらない
 # "RShift" は右 Shift 単独の 250ms 長押しで録音、離して確定。文字入力との併用時は取り消す
 # "LCtrl+RAlt" は左 Ctrl を先に押して右 Alt を 250ms 長押し。両方離して確定
 # "RAlt" は右 Alt 単独の 250ms 長押しで録音、離して確定
@@ -679,6 +680,7 @@ pub const MOD_CTRL: u8 = 1;
 pub const MOD_ALT: u8 = 2;
 pub const MOD_SHIFT: u8 = 4;
 pub const MOD_WIN: u8 = 8;
+pub const VK_CAPS_LOCK: u32 = 0x14;
 pub const VK_RIGHT_SHIFT: u32 = 0xA1;
 pub const VK_RIGHT_ALT: u32 = 0xA5;
 
@@ -688,7 +690,7 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
-/// "F8"、"Ctrl+Alt+J"、"RShift"、"RAlt"、"LCtrl+RAlt" の形を読む。
+/// "F8"、"Ctrl+Alt+J"、"CapsLock"、"RShift"、"RAlt"、"LCtrl+RAlt" の形を読む。
 /// マウスの設定アプリは修飾キー付きの組み合わせしか割り当てられないことがある。
 pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
     let mut mods = 0u8;
@@ -711,7 +713,7 @@ pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
     let vk = vk?;
     if (left_ctrl && vk != VK_RIGHT_ALT)
         || (vk == VK_RIGHT_ALT && !matches!(mods, 0 | MOD_CTRL))
-        || (vk == VK_RIGHT_SHIFT && mods != 0)
+        || (matches!(vk, VK_CAPS_LOCK | VK_RIGHT_SHIFT) && mods != 0)
     {
         return None;
     }
@@ -719,6 +721,9 @@ pub fn parse_hotkey(name: &str) -> Option<Hotkey> {
 }
 
 fn parse_key(key: &str) -> Option<u32> {
+    if matches!(key, "CAPSLOCK" | "CAPS LOCK" | "CAPS") {
+        return Some(VK_CAPS_LOCK);
+    }
     if matches!(
         key,
         "RSHIFT" | "RIGHTSHIFT" | "SHIFTRIGHT" | "右SHIFT" | "右シフト"
@@ -1102,6 +1107,26 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+J+K"), None);
         assert_eq!(parse_hotkey("Hyper+J"), None);
         assert_eq!(parse_hotkey(""), None);
+    }
+
+    #[test]
+    fn caps_lock_hotkey_accepts_only_standalone_aliases() {
+        let expected = Some(Hotkey { mods: 0, vk: 0x14 });
+        for name in ["CapsLock", "caps lock", "CAPS", " cApS LoCk "] {
+            assert_eq!(parse_hotkey(name), expected, "{name}");
+        }
+        for name in [
+            "Ctrl+CapsLock",
+            "Caps+Ctrl",
+            "LCtrl+Caps",
+            "Alt+Caps",
+            "Shift+Caps Lock",
+            "Win+CapsLock",
+            "CapsLock+A",
+            "Caps+CapsLock",
+        ] {
+            assert_eq!(parse_hotkey(name), None, "{name}");
+        }
     }
 
     #[test]

@@ -1,4 +1,6 @@
-use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_RIGHT_ALT, VK_RIGHT_SHIFT};
+use crate::config::{
+    Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, VK_CAPS_LOCK, VK_RIGHT_ALT, VK_RIGHT_SHIFT,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -6,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY,
+    VIRTUAL_KEY, VK_DBE_ALPHANUMERIC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, KillTimer, PeekMessageW, PostThreadMessageW,
@@ -53,8 +55,8 @@ impl HotkeyPress {
         self.settings as u32 & 0xffff
     }
 
-    pub fn is_right_shift(self) -> bool {
-        self.vk() == VK_RIGHT_SHIFT
+    pub fn is_solo_hold(self) -> bool {
+        matches!(self.vk(), VK_RIGHT_SHIFT | VK_CAPS_LOCK)
     }
 
     fn needs_left_ctrl(self) -> bool {
@@ -98,10 +100,15 @@ const HOLD_TO_TALK: u32 = 1 << 24;
 // 上位32ビットは設定の世代。同じ設定に戻しても、変更前の押下を確定に使わない。
 static HOTKEY: AtomicU64 = AtomicU64::new(0x77);
 static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
+static CAPS_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn caps_held() -> bool {
+    CAPS_CAPTURED.load(Ordering::Acquire)
+}
 thread_local! {
     static HOTKEY_KEYS: KeyStates = const { [const { Cell::new(None) }; 256] };
     static MODIFIER_HOLD: Cell<Option<ModifierHold>> = const { Cell::new(None) };
-    static SHIFT_MOUSE: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static HOLD_MOUSE: Cell<Option<HHOOK>> = const { Cell::new(None) };
 }
 // A held Enter produces repeated WM_KEYDOWN messages. Only its first physical
 // press may advance Recording -> Recognizing or request raw text.
@@ -285,14 +292,14 @@ fn clear_modifier_hold() {
             let _ = KillTimer(None, timer);
         }
     }
-    if let Some(hook) = SHIFT_MOUSE.take() {
+    if let Some(hook) = HOLD_MOUSE.take() {
         unsafe {
             let _ = UnhookWindowsHookEx(hook);
         }
     }
 }
 
-fn interrupts_shift_hold(message: u32) -> bool {
+fn interrupts_solo_hold(message: u32) -> bool {
     matches!(
         message,
         WM_LBUTTONDOWN
@@ -304,8 +311,8 @@ fn interrupts_shift_hold(message: u32) -> bool {
     )
 }
 
-unsafe extern "system" fn shift_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && interrupts_shift_hold(wparam.0 as u32) {
+unsafe extern "system" fn hold_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && interrupts_solo_hold(wparam.0 as u32) {
         let hold = MODIFIER_HOLD.get();
         clear_modifier_hold();
         if let Some(ModifierHold::Recording(press)) = hold {
@@ -317,9 +324,9 @@ unsafe extern "system" fn shift_mouse_proc(code: i32, wparam: WPARAM, lparam: LP
 
 fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
     let chord = press.needs_left_ctrl();
-    if press.vk() == VK_RIGHT_SHIFT
+    if press.is_solo_hold()
         && keys.iter().enumerate().any(|(vk, key)| {
-            vk != VK_RIGHT_SHIFT as usize
+            vk != press.vk() as usize
                 && key.get().is_some()
                 && unsafe { GetAsyncKeyState(vk as i32) } < 0
         })
@@ -333,7 +340,7 @@ fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
         return false;
     }
     if MODIFIER_HOLD.get().is_none() {
-        if press.is_right_shift() {
+        if press.is_solo_hold() {
             if [0x01, 0x02, 0x04, 0x05, 0x06]
                 .into_iter()
                 .any(|button| unsafe { GetAsyncKeyState(button) } < 0)
@@ -341,11 +348,11 @@ fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
                 return false;
             }
             let Ok(mouse) =
-                (unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(shift_mouse_proc), None, 0) })
+                (unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hold_mouse_proc), None, 0) })
             else {
                 return false;
             };
-            SHIFT_MOUSE.set(Some(mouse));
+            HOLD_MOUSE.set(Some(mouse));
         }
         let timer = unsafe { SetTimer(None, 0, HOLD_MS, None) };
         if timer == 0 {
@@ -354,7 +361,6 @@ fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
         }
         MODIFIER_HOLD.set(Some(ModifierHold::Waiting(press, timer)));
     }
-    // 単独モードでは Alt+Tab 等を通す。左 Ctrl を先に押した組み合わせだけを専有する。
     chord
 }
 
@@ -369,15 +375,14 @@ fn start_modifier_hold(timer: usize, now: u32) {
         let _ = KillTimer(None, timer);
     }
     MODIFIER_HOLD.set(None);
-    let expected_mods = if press.vk() == VK_RIGHT_SHIFT {
-        MOD_SHIFT
-    } else if press.needs_left_ctrl() {
-        MOD_CTRL
-    } else {
-        MOD_ALT
+    let expected_mods = match press.vk() {
+        VK_CAPS_LOCK => 0,
+        VK_RIGHT_SHIFT => MOD_SHIFT,
+        _ if press.needs_left_ctrl() => MOD_CTRL,
+        _ => MOD_ALT,
     };
     if !press.is_current()
-        || (preview_blocked() && !press.is_right_shift())
+        || (preview_blocked() && !press.is_solo_hold())
         || unsafe { current_mods() } != expected_mods
         || !notify_start(Some(press))
     {
@@ -399,7 +404,7 @@ fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
             }
         }
         Some(ModifierHold::Recording(press))
-            if press.vk() == VK_RIGHT_SHIFT && is_down && vk != VK_RIGHT_SHIFT =>
+            if press.is_solo_hold() && is_down && vk != press.vk() =>
         {
             clear_modifier_hold();
             if vk != 0x1B {
@@ -430,6 +435,9 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
         let Some(key) = keys.get(vk as usize) else {
             return false;
         };
+        if !is_down && vk == VK_CAPS_LOCK {
+            CAPS_CAPTURED.store(false, Ordering::Release);
+        }
         update_modifier_hold(vk, is_down, keys);
         if !is_down {
             let Some(HotkeyDown::Captured(press)) = key.take() else {
@@ -455,8 +463,12 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
             id: NEXT_PRESS_ID.fetch_add(1, Ordering::Relaxed),
             down_at: timestamp,
         };
-        if matches!(vk, VK_RIGHT_ALT | VK_RIGHT_SHIFT) {
-            let capture = arm_modifier_hold(new_press(), keys);
+        if matches!(vk, VK_RIGHT_ALT | VK_RIGHT_SHIFT | VK_CAPS_LOCK) {
+            // Lock state changes on the first down. Consume even taps and repeats.
+            if vk == VK_CAPS_LOCK {
+                CAPS_CAPTURED.store(true, Ordering::Release);
+            }
+            let capture = arm_modifier_hold(new_press(), keys) || vk == VK_CAPS_LOCK;
             if capture {
                 key.set(Some(HotkeyDown::Captured(None)));
             }
@@ -474,13 +486,21 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
     })
 }
 
+fn physical_key(vk: u32, scan: u32) -> u32 {
+    if scan == 0x3a && vk == u32::from(VK_DBE_ALPHANUMERIC.0) {
+        VK_CAPS_LOCK
+    } else {
+        vk
+    }
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code != HC_ACTION as i32 {
         return CallNextHookEx(None, code, wparam, lparam);
     }
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     {
-        let vk = kb.vkCode;
+        let vk = physical_key(kb.vkCode, kb.scanCode);
         let msg = wparam.0 as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -490,14 +510,11 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
             let active = mirror() != MIRROR_IDLE || PENDING_KEYS.load(Ordering::SeqCst) > 0;
             if vk == VIRTUAL_KEY(0x0D).0 as u32 {
-                let shift_enter = HOTKEY.load(Ordering::SeqCst) as u32 & 0xffff == VK_RIGHT_SHIFT
-                    && HOTKEY_KEYS.with(|keys| keys[VK_RIGHT_SHIFT as usize].get().is_some());
-                let (swallow, send) = capture_press(
-                    &ENTER_HELD,
-                    &ENTER_CAPTURED,
-                    is_down,
-                    active && !shift_enter,
-                );
+                let trigger = HOTKEY.load(Ordering::SeqCst) as u32 & 0xffff;
+                let typing = matches!(trigger, VK_RIGHT_SHIFT | VK_CAPS_LOCK)
+                    && HOTKEY_KEYS.with(|keys| keys[trigger as usize].get().is_some());
+                let (swallow, send) =
+                    capture_press(&ENTER_HELD, &ENTER_CAPTURED, is_down, active && !typing);
                 if send {
                     if let Some(sender) = SENDER.get() {
                         let _ = sender.send(KeyEvent::Enter);
@@ -531,7 +548,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clicks_and_scrolling_cancel_shift_but_pointer_motion_does_not() {
+    fn jis_alphanumeric_only_counts_as_caps_on_the_physical_caps_key() {
+        assert_eq!(physical_key(0x14, 0x3a), VK_CAPS_LOCK);
+        assert_eq!(physical_key(0xf0, 0x3a), VK_CAPS_LOCK);
+        assert_eq!(physical_key(0xf0, 0), 0xf0);
+        assert_eq!(physical_key(VK_LEFT_CTRL, 0x3a), VK_LEFT_CTRL);
+    }
+
+    #[test]
+    fn clicks_and_scrolling_cancel_solo_holds_but_pointer_motion_does_not() {
         use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
         for message in [
             WM_LBUTTONDOWN,
@@ -541,10 +566,10 @@ mod tests {
             WM_MOUSEWHEEL,
             WM_MOUSEHWHEEL,
         ] {
-            assert!(interrupts_shift_hold(message));
+            assert!(interrupts_solo_hold(message));
         }
-        assert!(!interrupts_shift_hold(WM_MOUSEMOVE));
-        assert!(!interrupts_shift_hold(WM_LBUTTONUP));
+        assert!(!interrupts_solo_hold(WM_MOUSEMOVE));
+        assert!(!interrupts_solo_hold(WM_LBUTTONUP));
     }
 
     #[test]

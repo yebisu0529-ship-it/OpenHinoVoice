@@ -2,6 +2,7 @@
 speech_exe = ""
 # 認識モデル。speech.cpp のモデル名か .gguf のパス。名前なら初回に自動で取得する
 model = "haas-ja-v1.0:q4_k"
+# "CapsLock" は Caps Lock 単独の 250ms 長押しで録音、離して確定。短押しでも大文字ロックは切り替わらない
 # "RShift" は右 Shift 単独の 250ms 長押しで録音、離して確定。文字入力との併用時は取り消す
 # "LCtrl+RAlt" は左 Ctrl を先に押して右 Alt を 250ms 長押し。両方離して確定
 # "RAlt" は右 Alt 単独の 250ms 長押しで録音、離して確定

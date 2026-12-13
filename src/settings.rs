@@ -29,7 +29,10 @@ const HINOMARU_RED: Color32 = Color32::from_rgb(188, 0, 45);
 const OK_GREEN: Color32 = Color32::from_rgb(40, 140, 70);
 const SAMPLE: &str = "えーと、明日の会議は午後3時からに変更になりました。資料は、あのー、共有フォルダにおいてあります。";
 const MIC_TEST_DURATION: Duration = Duration::from_secs(10);
-fn modifier_hold_help(key: config::Hotkey) -> Option<&'static str> {
+fn dedicated_hold_help(key: config::Hotkey) -> Option<&'static str> {
+    if key.vk == config::VK_CAPS_LOCK {
+        return Some("Caps Lock を単独で 250 ミリ秒長押しすると録音が始まり、離すと確定します。短押しで大文字ロックは切り替わりません。別のキー、クリック、ホイール操作で録音を取り消します。");
+    }
     if key.vk == config::VK_RIGHT_SHIFT {
         return Some("右 Shift を単独で 250 ミリ秒長押しし、録音表示が出たら話します。離すと確定します。別のキーを押すと録音を取り消し、大文字入力や範囲選択ができます。");
     }
@@ -1177,7 +1180,7 @@ impl Settings {
         self.microphone_controls(ui);
         ui.add_space(18.0);
         ui.strong("3. 話して入力する");
-        if let Some(help) = config::parse_hotkey(&self.cfg.hotkey).and_then(modifier_hold_help) {
+        if let Some(help) = config::parse_hotkey(&self.cfg.hotkey).and_then(dedicated_hold_help) {
             ui.label(help);
         } else if self.cfg.hold_to_talk {
             ui.label(format!(
@@ -1492,18 +1495,18 @@ impl Settings {
                         self.validation_focus = None;
                     }
                     let hotkey = config::parse_hotkey(&self.cfg.hotkey);
-                    let hold_help = hotkey.and_then(modifier_hold_help);
+                    let hold_help = hotkey.and_then(dedicated_hold_help);
                     if hotkey.is_none() {
                         ui.colored_label(
                             HINOMARU_RED,
-                            "録音開始キーの入力を確認してください（例：Ctrl+Alt+J、F8、RShift）",
+                            "録音開始キーの入力を確認してください（例：Ctrl+Alt+J、F8、CapsLock）",
                         );
                     } else if hold_help.is_none() {
                         hint(
                             ui,
                             "マウスのボタンに割り当てるときは、同じ組み合わせを設定アプリにも入れます",
                         );
-                        hint(ui, "右 Shift の長押しには RShift を指定します。右 Alt には LCtrl+RAlt または RAlt を指定できます。");
+                        hint(ui, "Caps Lock と右 Shift の長押しには、それぞれ CapsLock と RShift を指定します。右 Alt には LCtrl+RAlt または RAlt を指定できます。");
                     }
                     if hotkey.is_some_and(|key| key.vk == config::VK_RIGHT_SHIFT)
                         && filter_keys_shortcut_enabled()
