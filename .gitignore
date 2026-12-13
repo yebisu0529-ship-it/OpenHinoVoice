@@ -1,4 +1,7 @@
 /target
+__pycache__/
+*.safetensors
+*.pyc
 /.worktrees/
 /video/
 /releases/

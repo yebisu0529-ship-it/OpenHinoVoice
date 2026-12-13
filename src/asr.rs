@@ -305,11 +305,36 @@ pub struct Worker {
     protocol: u64,
 }
 
+pub(crate) fn is_redux_model(model: &str) -> bool {
+    Path::new(model)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+}
+
+fn worker_command(exe: &str, model: &str) -> Result<Command, AsrError> {
+    let mut command = Command::new(exe);
+    if is_redux_model(model) {
+        let script = std::env::current_exe()
+            .map_err(|e| AsrError::Spawn(e.to_string()))?
+            .with_file_name("haas_worker.py");
+        if !script.is_file() {
+            return Err(AsrError::Spawn(
+                "アプリと同じフォルダに haas_worker.py を置いてください".into(),
+            ));
+        }
+        command
+            .args(["-I", "-X", "utf8"])
+            .arg(&script)
+            .env("HAAS_REDUX_DIR", script.parent().unwrap())
+            .env("CUDA_VISIBLE_DEVICES", "-1");
+    }
+    command.arg("worker").arg(model);
+    Ok(command)
+}
+
 impl Worker {
     pub fn spawn(exe: &str, model: &str) -> Result<Worker, AsrError> {
-        let mut child = Command::new(exe)
-            .arg("worker")
-            .arg(model)
+        let mut child = worker_command(exe, model)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -535,7 +560,11 @@ pub fn model_fetched(speech_exe: &str, model: &str) -> Result<bool, String> {
     if path.is_file() {
         return Ok(true);
     }
-    if path.is_absolute() || model.to_ascii_lowercase().ends_with(".gguf") || model.contains('\\') {
+    if path.is_absolute()
+        || is_redux_model(model)
+        || model.to_ascii_lowercase().ends_with(".gguf")
+        || model.contains('\\')
+    {
         return Ok(false);
     }
     let output = Command::new(speech_exe)
@@ -556,6 +585,12 @@ pub fn model_fetched(speech_exe: &str, model: &str) -> Result<bool, String> {
 
 pub fn check_offline_model(speech_exe: &str, model: &str, offline: bool) -> Result<(), String> {
     if offline && !model_fetched(speech_exe, model)? {
+        if is_redux_model(model) {
+            return Err(
+                "Haas Redux の重みが見つかりません。「認識」でモデルの場所を確認してください"
+                    .into(),
+            );
+        }
         return Err("認識モデルが未取得です。オンラインのときに 1 回取得してください".into());
     }
     Ok(())
@@ -999,6 +1034,24 @@ fn send_and_await(
 mod tests {
     use super::*;
     use std::sync::mpsc::Sender;
+
+    #[test]
+    fn local_redux_models_do_not_query_the_speech_catalog() {
+        assert!(is_redux_model(r"C:\音声 入力\haas.SAFETENSORS"));
+        assert!(!is_redux_model("haas-ja-v1.0:q4_k"));
+        assert!(!is_redux_model("voice.safetensors.gguf"));
+        assert!(!model_fetched("no-interpreter", "__absent__.safetensors").unwrap());
+        assert!(
+            check_offline_model("no-interpreter", "__absent__.safetensors", true)
+                .unwrap_err()
+                .contains("Haas Redux")
+        );
+        let cmd = worker_command("speech.exe", "haas-ja-v1.0:q4_k").unwrap();
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["worker", "haas-ja-v1.0:q4_k"]
+        );
+    }
 
     #[test]
     fn a_model_limit_is_not_a_complete_transcript() {

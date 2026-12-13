@@ -36,6 +36,8 @@ speech_exe = ""
 # 認識モデル。speech.cpp のモデル名か .gguf のパス。名前なら初回に自動で取得する
 model = "haas-ja-v1.0:q4_k"
 hotkey = "F8"
+# true なら録音開始キーを 250ms 以上押して離すと確定する。短押しは Enter で確定、Esc で取り消す
+hold_to_talk = false
 # 最大録音時間(分)。1、3、5、10、30、60から選択。到達時は自動で認識へ進む
 max_recording_minutes = 5
 # 録音中の表示の色。"hinomaru"(白地に赤い点)か "auto"(Windows のライト、ダークに合わせる)
@@ -61,7 +63,7 @@ startup_sound = false
 sound_events = { start = true, stop = true, done = true, warning = true, error = true, cancel = false }
 
 # リアルタイム表示。話している途中の文字と区間の確定を画面の上の帯に出す。
-# 入力欄には何も書かず、Enter を押したあとの最終的な文だけが入る
+# 入力欄に入るのは確定後の最終的な文だけ
 live_caption = true
 # 仮の表示。話している途中の音を 1 秒ごとに認識させて帯に出す。処理の遅い PC ではオフにする
 partial_caption = true
@@ -195,6 +197,8 @@ pub struct Config {
     pub model: String,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    #[serde(default)]
+    pub hold_to_talk: bool,
     #[serde(default = "default_max_recording_minutes")]
     pub max_recording_minutes: u32,
     #[serde(default = "default_theme")]
@@ -753,6 +757,7 @@ mod tests {
         assert_eq!(cfg.speech_exe, "");
         assert_eq!(cfg.model, "haas-ja-v1.0:q4_k");
         assert_eq!(cfg.hotkey, "F8");
+        assert!(!cfg.hold_to_talk);
         assert_eq!(cfg.max_recording_minutes, 5);
         assert_eq!(cfg.theme, "hinomaru");
         assert_eq!(cfg.format.timeout_ms, 10000);
@@ -909,16 +914,19 @@ mod tests {
     #[test]
     fn set_values_inserts_missing_keys_in_the_right_place() {
         let text = "speech_exe = 'a'\nmodel = 'b'\n\n[format]\nmodel = \"m\"\n";
+        assert!(!parse(text).unwrap().hold_to_talk);
         let out = set_values(
             text,
             &[
                 (None, "theme", toml::Value::from("auto")),
+                (None, "hold_to_talk", toml::Value::from(true)),
                 (Some("format"), "api_key", toml::Value::from("k")),
             ],
         )
         .unwrap();
         let cfg = parse(&out).expect("must parse");
         assert_eq!(cfg.theme, "auto");
+        assert!(cfg.hold_to_talk);
         assert_eq!(cfg.format.api_key, "k");
         assert_eq!(cfg.format.model, "m");
     }

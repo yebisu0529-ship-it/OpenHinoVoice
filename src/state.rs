@@ -23,6 +23,12 @@ pub enum State {
     },
 }
 
+impl State {
+    pub fn is_recording(&self) -> bool {
+        matches!(self, Self::Recording | Self::Editing { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     F8,

@@ -1,4 +1,5 @@
 use crate::config::{Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -15,9 +16,46 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
-    Hotkey,
+    Hotkey(Option<u64>),
+    HotkeyReleased(HotkeyPress),
     Enter,
     Esc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyPress {
+    settings: u64,
+    id: u64,
+    down_at: u32,
+}
+
+impl HotkeyPress {
+    pub fn id(self) -> u64 {
+        self.id
+    }
+
+    pub fn is_current(self) -> bool {
+        self.settings == HOTKEY.load(Ordering::SeqCst)
+    }
+
+    fn release(self, up_at: u32) -> Option<KeyEvent> {
+        (up_at.wrapping_sub(self.down_at) >= 250).then_some(KeyEvent::HotkeyReleased(self))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            settings: HOTKEY.load(Ordering::SeqCst),
+            id: NEXT_PRESS_ID.fetch_add(1, Ordering::Relaxed),
+            down_at: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HotkeyDown {
+    PassedThrough,
+    Captured(Option<HotkeyPress>),
 }
 
 pub const MIRROR_IDLE: u8 = 0;
@@ -29,10 +67,13 @@ static SENDER: OnceLock<Sender<KeyEvent>> = OnceLock::new();
 static RESIDENT_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static MIRROR: AtomicU8 = AtomicU8::new(MIRROR_IDLE);
 static PENDING_KEYS: AtomicU32 = AtomicU32::new(0);
-// 主キーと修飾キーは一つの値にして、設定更新の途中の組合せを読まない。
-static HOTKEY: AtomicU32 = AtomicU32::new(0x77);
-// 押下を横取りした主キーは、離したときも横取りしてアプリに片側だけ届かないようにする
-static CAPTURED_HOTKEYS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const HOLD_TO_TALK: u32 = 1 << 24;
+// 上位32ビットは設定の世代。同じ設定に戻しても、変更前の押下を確定に使わない。
+static HOTKEY: AtomicU64 = AtomicU64::new(0x77);
+static NEXT_PRESS_ID: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static HOTKEY_KEYS: [Cell<Option<HotkeyDown>>; 256] = [const { Cell::new(None) }; 256];
+}
 // A held Enter produces repeated WM_KEYDOWN messages. Only its first physical
 // press may advance Recording -> Recognizing or request raw text.
 static ENTER_HELD: AtomicBool = AtomicBool::new(false);
@@ -93,15 +134,22 @@ pub fn mirror() -> u8 {
     MIRROR.load(Ordering::SeqCst)
 }
 
-pub fn set_hotkey(hotkey: Hotkey) {
-    HOTKEY.store(hotkey.vk | (u32::from(hotkey.mods) << 16), Ordering::SeqCst);
+pub fn set_hotkey(hotkey: Option<Hotkey>, hold_to_talk: bool) {
+    let _ = HOTKEY.try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+        let key = hotkey.map_or(current as u32 & 0x00ff_ffff, |h| {
+            h.vk | (u32::from(h.mods) << 16)
+        });
+        let settings = key | if hold_to_talk { HOLD_TO_TALK } else { 0 };
+        (settings != current as u32)
+            .then_some((current & !u64::from(u32::MAX)).wrapping_add(1 << 32) | u64::from(settings))
+    });
 }
 
-pub fn install(sender: Sender<KeyEvent>, hotkey: Hotkey) -> Result<(), String> {
+pub fn install(sender: Sender<KeyEvent>, hotkey: Hotkey, hold_to_talk: bool) -> Result<(), String> {
     SENDER
         .set(sender)
         .map_err(|_| "キーフックは既に初期化されています".to_string())?;
-    set_hotkey(hotkey);
+    set_hotkey(Some(hotkey), hold_to_talk);
     RESIDENT_WINDOW.store(crate::overlay::hwnd().0 as isize, Ordering::Release);
     let (ready, result) = channel();
     let thread = std::thread::Builder::new()
@@ -176,6 +224,59 @@ unsafe fn send_mask_key() {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
+    HOTKEY_KEYS.with(|keys| {
+        let Some(key) = keys.get(vk as usize) else {
+            return false;
+        };
+        if !is_down {
+            let Some(HotkeyDown::Captured(press)) = key.take() else {
+                return false;
+            };
+            if let Some(event) = press.and_then(|press| press.release(timestamp)) {
+                if let Some(sender) = SENDER.get() {
+                    let _ = sender.send(event);
+                }
+                wake_resident();
+            }
+            return true;
+        }
+        if let Some(previous) = key.get() {
+            return matches!(previous, HotkeyDown::Captured(_));
+        }
+        key.set(Some(HotkeyDown::PassedThrough));
+        let settings = HOTKEY.load(Ordering::SeqCst);
+        let packed = settings as u32;
+        let mods = (packed >> 16) as u8;
+        if vk != packed & 0xffff || unsafe { current_mods() } != mods {
+            return false;
+        }
+        let Some(sender) = SENDER.get() else {
+            return false;
+        };
+        let press = (packed & HOLD_TO_TALK != 0).then(|| HotkeyPress {
+            settings,
+            id: NEXT_PRESS_ID.fetch_add(1, Ordering::Relaxed),
+            down_at: timestamp,
+        });
+        // 本体が開始を処理する前の Enter/Esc も同じ録音の操作として捕捉する。
+        PENDING_KEYS.fetch_add(1, Ordering::SeqCst);
+        if sender
+            .send(KeyEvent::Hotkey(press.map(HotkeyPress::id)))
+            .is_err()
+        {
+            acknowledge_hotkey();
+            return false;
+        }
+        key.set(Some(HotkeyDown::Captured(press)));
+        if mods & (MOD_ALT | MOD_WIN) != 0 {
+            unsafe { send_mask_key() };
+        }
+        wake_resident();
+        true
+    })
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code != HC_ACTION as i32 {
         return CallNextHookEx(None, code, wparam, lparam);
@@ -187,35 +288,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         if is_down || is_up {
-            let captured = &CAPTURED_HOTKEYS[(vk / 64).min(3) as usize];
-            let bit = 1_u64 << (vk % 64);
-            if captured.load(Ordering::SeqCst) & bit != 0 {
-                if is_up {
-                    captured.fetch_and(!bit, Ordering::SeqCst);
-                }
+            if capture_hotkey(vk, is_down, kb.time) {
                 return LRESULT(1);
-            }
-            let packed = HOTKEY.load(Ordering::SeqCst);
-            let hotkey = packed & 0xffff;
-            if vk == hotkey && is_down {
-                let mods = (packed >> 16) as u8;
-                if current_mods() == mods {
-                    // 本体が開始を処理する前の Enter/Esc も同じ録音の操作として捕捉する。
-                    PENDING_KEYS.fetch_add(1, Ordering::SeqCst);
-                    if SENDER
-                        .get()
-                        .is_some_and(|sender| sender.send(KeyEvent::Hotkey).is_ok())
-                    {
-                        captured.fetch_or(bit, Ordering::SeqCst);
-                        if mods & (MOD_ALT | MOD_WIN) != 0 {
-                            send_mask_key();
-                        }
-                        wake_resident();
-                        return LRESULT(1);
-                    }
-                    acknowledge_hotkey();
-                }
-                return CallNextHookEx(None, code, wparam, lparam);
             }
             let active = mirror() != MIRROR_IDLE || PENDING_KEYS.load(Ordering::SeqCst) > 0;
             if vk == VIRTUAL_KEY(0x0D).0 as u32 {
@@ -251,6 +325,17 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkey_release_uses_the_250_ms_boundary_across_timestamp_wrap() {
+        let press = HotkeyPress {
+            settings: u64::from(HOLD_TO_TALK | 0x77),
+            id: 0,
+            down_at: u32::MAX - 100,
+        };
+        assert_eq!(press.release(148), None);
+        assert_eq!(press.release(149), Some(KeyEvent::HotkeyReleased(press)));
+    }
 
     #[test]
     fn enter_repeat_never_issues_second_event_after_state_transition() {

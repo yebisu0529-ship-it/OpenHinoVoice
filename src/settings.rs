@@ -528,6 +528,7 @@ impl Settings {
         };
         let mut edits = vec![
             (None, "hotkey", V::from(self.cfg.hotkey.trim())),
+            (None, "hold_to_talk", V::from(self.cfg.hold_to_talk)),
             (
                 None,
                 "max_recording_minutes",
@@ -759,7 +760,7 @@ impl Settings {
         if let Some(test) = self.mic_test.take() {
             let detected = test.peak >= 0.001;
             self.mic_result = Some((detected, if detected {
-                "マイクの入力を検出しました。保存後、録音開始キー → 話す → Enter で音声入力を試せます"
+                "マイクの入力を検出しました。保存後、録音開始キーを押して音声入力を試せます"
             } else {
                 "入力がほとんどありません。マイクの選択、ミュート、Windows のマイク許可を確認してください"
             }.into()));
@@ -1096,7 +1097,13 @@ impl Settings {
         ui.add_space(16.0);
         let exe_ready = !Self::needs_setup(&self.cfg);
         ui.strong("1. 音声認識を準備する");
-        if exe_ready {
+        if asr::is_redux_model(&self.cfg.model) {
+            if exe_ready {
+                ui.colored_label(OK_GREEN, "Haas Redux 用の Python が見つかりました");
+            } else {
+                ui.colored_label(HINOMARU_RED, "「認識」で Python の場所を確認してください");
+            }
+        } else if exe_ready {
             ui.colored_label(OK_GREEN, "speech.cpp が見つかりました");
         } else {
             ui.colored_label(HINOMARU_RED, "speech.cpp が見つかりません");
@@ -1111,10 +1118,17 @@ impl Settings {
         self.microphone_controls(ui);
         ui.add_space(18.0);
         ui.strong("3. 話して入力する");
-        ui.label(format!(
-            "{} で録音開始 → 話す → Enter で確定",
-            self.cfg.hotkey
-        ));
+        if self.cfg.hold_to_talk {
+            ui.label(format!(
+                "{} を押して話す → 250ms 以上押したら離して確定。短押しなら Enter で確定",
+                self.cfg.hotkey
+            ));
+        } else {
+            ui.label(format!(
+                "{} で録音開始 → 話す → Enter で確定",
+                self.cfg.hotkey
+            ));
+        }
         hint(
             ui,
             "Esc で取り消せます。途中の字幕は画面にだけ表示し、入力欄には確定後に送ります。",
@@ -1136,6 +1150,17 @@ impl Settings {
     }
 
     fn model_controls(&mut self, ui: &mut egui::Ui) {
+        if asr::is_redux_model(&self.cfg.model) {
+            let path = std::path::Path::new(&self.cfg.model);
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            ui.label(format!("Haas Redux  /  CPU  ·  {name}"));
+            if path.is_file() {
+                ui.colored_label(OK_GREEN, "モデルファイルを確認しました");
+            } else {
+                ui.colored_label(HINOMARU_RED, "モデルファイルが見つかりません");
+            }
+            return;
+        }
         let exe_ready = !Self::needs_setup(&self.cfg);
         if exe_ready
             && self.model_job.is_none()
@@ -1346,7 +1371,14 @@ impl Settings {
             );
             ui.end_row();
             ui.label("認識エンジン");
-            ui.label(if !exe_ready {
+            ui.label(if asr::is_redux_model(&self.cfg.model) {
+                if exe_ready {
+                    "Haas Redux  /  CPU"
+                } else {
+                    "Python が見つかりません"
+                }
+                .to_string()
+            } else if !exe_ready {
                 "speech.exe が見つかりません".to_string()
             } else if self.cfg.speech_exe.is_empty() {
                 "speech.cpp を自動検出済み".to_string()
@@ -1373,7 +1405,7 @@ impl Settings {
         if snapshot.is_some_and(|s| s.recent.is_empty()) {
             hint(
                 ui,
-                "まだありません。録音開始キーを押して話し、Enter を押すとここに残ります",
+                "まだありません。録音開始キーを押して話し、確定するとここに残ります",
             );
         }
         for entry in snapshot.into_iter().flat_map(|s| &s.recent) {
@@ -1408,6 +1440,16 @@ impl Settings {
             });
             ui.end_row();
 
+            ui.label("録音の確定");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.cfg.hold_to_talk, "長押しして離すと確定");
+                hint(
+                    ui,
+                    "オンの場合、録音開始キーを 250ms 以上押して離すと確定します。短押しは Enter で確定。Esc で取り消せます。",
+                );
+            });
+            ui.end_row();
+
             ui.label("最大録音時間");
             ui.vertical(|ui| {
                 egui::ComboBox::from_id_salt("max_recording_minutes")
@@ -1423,7 +1465,7 @@ impl Settings {
                     });
                 hint(
                     ui,
-                    "時間になると自動で録音を終了します。発話の切れ目ごとに認識を進め、Enter の後は残っている区間の処理を待ちます",
+                    "時間になると自動で録音を終了します。発話の切れ目ごとに認識を進め、確定後は残っている区間の処理を待ちます",
                 );
             });
             ui.end_row();
@@ -1720,7 +1762,10 @@ impl Settings {
     }
     fn format(&mut self, ui: &mut egui::Ui) {
         section(ui, "整形(AI)");
-        hint(ui, "Enter を 1 回押したときに、書き起こしを AI で整えます。音声は送らず、文字だけを送ります。");
+        hint(
+            ui,
+            "録音を確定すると、書き起こしを AI で整えます。音声は送らず、文字だけを送ります。",
+        );
         ui.add_space(10.0);
         let before = self.cfg.format.provider.clone();
         grid(ui, "provider", |ui| {
@@ -2121,6 +2166,21 @@ impl Settings {
             });
             ui.end_row();
 
+            if asr::is_redux_model(&self.cfg.model) {
+                ui.label("認識モデル");
+                ui.label("Haas Redux  /  CPU");
+                ui.end_row();
+                ui.label("Python");
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.speech_exe).desired_width(340.0));
+                ui.end_row();
+                ui.label("用語辞書");
+                hint(
+                    ui,
+                    "指定した別表記を認識後に置換します。語彙ヒントは使いません。",
+                );
+                ui.end_row();
+                return;
+            }
             ui.label("認識モデル");
             let label = ASR_MODELS
                 .iter()

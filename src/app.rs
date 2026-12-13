@@ -436,6 +436,7 @@ struct App {
     latest_delta: Arc<Mutex<Option<(u64, String)>>>,
     quit_started: Option<Instant>,
     start_requested: bool,
+    recording_press: Option<u64>,
     paste_notice: Option<OverlayKind>,
 }
 
@@ -502,6 +503,7 @@ impl App {
             latest_delta: Arc::new(Mutex::new(None)),
             quit_started: None,
             start_requested: false,
+            recording_press: None,
             paste_notice: None,
         }
     }
@@ -536,6 +538,9 @@ impl App {
     }
 
     fn set_state(&mut self, next: State) {
+        if !next.is_recording() {
+            self.recording_press = None;
+        }
         self.state = next;
         self.sync_mirror();
     }
@@ -627,6 +632,19 @@ impl App {
         }
     }
 
+    fn release_recording_hotkey(&mut self, press: hook::HotkeyPress) {
+        if self.recording_press != Some(press.id()) || !press.is_current() {
+            return;
+        }
+        self.recording_press = None;
+        if self.state.is_recording() {
+            self.dispatch(Event::Enter);
+        } else if self.start_requested {
+            self.start_requested = false;
+            self.sync_mirror();
+        }
+    }
+
     fn dispatch(&mut self, event: Event) {
         let cancelled = matches!(&event, Event::Esc)
             && (!matches!(self.state, State::Idle)
@@ -635,6 +653,7 @@ impl App {
         if matches!(&event, Event::Esc) {
             self.paste_notice = None;
             self.start_requested = false;
+            self.recording_press = None;
         }
         if let Some(replay) = &mut self.replay {
             match &event {
@@ -1245,10 +1264,15 @@ impl App {
         }
         while let Ok(key) = keys.try_recv() {
             match key {
-                hook::KeyEvent::Hotkey => {
+                hook::KeyEvent::Hotkey(press) => {
+                    let can_start = matches!(self.state, State::Idle) && !self.start_requested;
                     self.request_recording(uia::probe_selected_text);
+                    if can_start && (self.state.is_recording() || self.start_requested) {
+                        self.recording_press = press;
+                    }
                     hook::acknowledge_hotkey();
                 }
+                hook::KeyEvent::HotkeyReleased(press) => self.release_recording_hotkey(press),
                 hook::KeyEvent::Enter => self.dispatch(Event::Enter),
                 hook::KeyEvent::Esc => self.dispatch(Event::Esc),
             }
@@ -1404,7 +1428,7 @@ impl App {
     }
 
     fn tick_session(&mut self) {
-        let in_recording = matches!(self.state, State::Recording | State::Editing { .. });
+        let in_recording = self.state.is_recording();
         let in_recognizing = matches!(
             self.state,
             State::Recognizing { .. } | State::EditRecognizing { .. }
@@ -2563,7 +2587,7 @@ pub fn run() {
     }
 
     let (key_tx, key_rx) = channel::<hook::KeyEvent>();
-    if let Err(e) = hook::install(key_tx, hotkey) {
+    if let Err(e) = hook::install(key_tx, hotkey, cfg.hold_to_talk) {
         overlay::show_error(&e);
         return;
     }
@@ -2610,9 +2634,7 @@ pub fn run() {
                 config_mtime = mtime;
                 match config::load() {
                     Ok(cfg) => {
-                        if let Some(h) = config::parse_hotkey(&cfg.hotkey) {
-                            hook::set_hotkey(h);
-                        }
+                        hook::set_hotkey(config::parse_hotkey(&cfg.hotkey), cfg.hold_to_talk);
                         overlay::set_theme(&cfg.theme);
                         let feedback = FeedbackSettings::from_config(&cfg);
                         overlay::set_feedback(feedback.hud_style, feedback.motion);
@@ -3345,6 +3367,7 @@ mod flow_tests {
             latest_delta: Arc::new(Mutex::new(None)),
             quit_started: None,
             start_requested: false,
+            recording_press: None,
             paste_notice: None,
         }
     }
@@ -3367,6 +3390,54 @@ mod flow_tests {
             expires: Instant::now() + Duration::from_secs(60),
         });
         app
+    }
+
+    #[test]
+    fn held_key_release_only_confirms_its_own_active_recording_once() {
+        let press = hook::HotkeyPress::fixture();
+        let mut app = test_app();
+        app.set_state(State::Recording);
+        app.recording_press = Some(press.id());
+        app.release_recording_hotkey(hook::HotkeyPress::fixture());
+        assert_eq!(app.state, State::Recording);
+
+        app.release_recording_hotkey(press);
+        app.release_recording_hotkey(press);
+        assert_eq!(
+            app.state,
+            State::Recognizing {
+                raw_requested: false
+            }
+        );
+    }
+
+    #[test]
+    fn manual_enter_or_escape_invalidates_the_recording_hotkey_release() {
+        for event in [Event::Enter, Event::Esc] {
+            let press = hook::HotkeyPress::fixture();
+            let mut app = test_app();
+            app.set_state(State::Recording);
+            app.recording_press = Some(press.id());
+            app.dispatch(event);
+            let expected = app.state.clone();
+            app.release_recording_hotkey(press);
+            assert_eq!(app.state, expected);
+        }
+    }
+
+    #[test]
+    fn long_release_before_queued_recording_starts_cancels_only_the_next_start() {
+        let press = hook::HotkeyPress::fixture();
+        let mut app = recording_request_app();
+        queue_recording_request(&mut app);
+        app.recording_press = Some(press.id());
+
+        app.release_recording_hotkey(press);
+        assert!(app.pending_paste.is_some());
+        assert!(!app.start_requested);
+        app.pending_paste = None;
+        app.resume_requested_recording(|_| panic!("release must cancel the queued start"));
+        assert_eq!(app.state, State::Idle);
     }
 
     fn queue_recording_request(app: &mut App) {

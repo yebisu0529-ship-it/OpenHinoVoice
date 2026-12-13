@@ -354,7 +354,11 @@ impl Drop for RunningApp {
 }
 
 fn key_press(vk: u16) {
-    let make = |up| INPUT {
+    send_key_events(vk, [false, true]);
+}
+
+fn send_key_events<const N: usize>(vk: u16, key_up: [bool; N]) {
+    let keys = key_up.map(|up| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -367,11 +371,10 @@ fn key_press(vk: u16) {
                 ..Default::default()
             },
         },
-    };
-    let keys = [make(false), make(true)];
+    });
     assert_eq!(
         unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) },
-        2
+        N as u32
     );
 }
 
@@ -432,7 +435,8 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     let _owner_binding = overlay::test_owner(owner.0);
     let mut target = EditTarget::new();
     let (key_tx, key_rx) = channel();
-    hook::install(key_tx.clone(), config::Hotkey { mods: 0, vk: 0x77 }).unwrap();
+    let hotkey = config::Hotkey { mods: 0, vk: 0x77 };
+    hook::install(key_tx.clone(), hotkey, false).unwrap();
     let _hook = InstalledHook;
     let mut cfg = config::parse(config::EXAMPLE_TOML).unwrap();
     cfg.sounds = false;
@@ -460,7 +464,17 @@ fn record_enter_pastes_once_and_restores_clipboard() {
     });
     app.sync_mirror();
     let mut expected = String::from("前置き:");
-    for (index, text) in ["音声入力テスト😀", "次の文章"].into_iter().enumerate() {
+    for (index, text) in [
+        "音声入力テスト😀",
+        "次の文章",
+        "長押しの文章",
+        "設定変更後の文章",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.cfg.hold_to_talk = index != 0;
+        hook::set_hotkey(Some(hotkey), app.cfg.hold_to_talk);
         let seeded_clipboard = format!("previous clipboard {index}");
         paste::copy_text_to_clipboard(&seeded_clipboard, owner.0).unwrap();
         assert_eq!(unsafe { GetForegroundWindow() }, target.top);
@@ -469,14 +483,30 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_ne!(captured.process_id(), std::process::id());
         let samples = [vec![0.0; 3200], vec![0.3; 6400]].concat();
         app.fixture_recorder = Some(Recorder::fixture(16000, samples));
-        key_press(0x77);
+        let held = index != 1;
+        if held {
+            send_key_events(0x77, [false]);
+        } else {
+            key_press(0x77);
+        }
         wait_for(app, &key_rx, "F8 to start recording", |app| {
             app.state == State::Recording
         });
         assert_eq!(app.session.paste_target, Some(captured));
         assert!(app.session.recorder.is_some());
-        key_press(0x0D);
-        wait_for(app, &key_rx, "Enter to request recognition", |_| {
+        if index == 3 {
+            hook::set_hotkey(Some(config::Hotkey { mods: 0, vk: 0x78 }), true);
+            hook::set_hotkey(Some(hotkey), true);
+        }
+        if held {
+            std::thread::sleep(Duration::from_millis(275));
+            key_press(0x78);
+            send_key_events(0x77, [false, true]);
+        }
+        if index != 2 {
+            key_press(0x0D);
+        }
+        wait_for(app, &key_rx, "commit to request recognition", |_| {
             sent.lock()
                 .unwrap()
                 .lines()
@@ -487,6 +517,12 @@ fn record_enter_pastes_once_and_restores_clipboard() {
                 .count()
                 == index + 1
         });
+        assert_eq!(
+            app.state,
+            State::Recognizing {
+                raw_requested: false
+            }
+        );
         terminals
             .send(
                 serde_json::json!({"type":"end", "id":"s0", "text":text, "stop":"complete"})
@@ -520,7 +556,7 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         assert_eq!(
             target.text(),
             expected,
-            "Enter must be swallowed and the transcript inserted once"
+            "Commit must insert exactly one transcript without an extra keystroke"
         );
         assert_eq!(
             clipboard_text(owner.0),
