@@ -652,6 +652,16 @@ impl App {
         }
     }
 
+    fn return_session_worker(&mut self) {
+        if let Some(worker) = self.session.worker.take() {
+            self.keep_worker(
+                worker,
+                WorkerKey::for_config(&self.session.cfg),
+                Instant::now(),
+            );
+        }
+    }
+
     fn clear_idle_worker(&mut self) {
         self.cancel_startup_worker();
         if let Some(kept) = self.kept_worker.take() {
@@ -783,6 +793,14 @@ impl App {
                 || self.pending_paste.is_some()
                 || self.start_requested);
         if matches!(&event, Event::Esc) {
+            if self.state.is_recording()
+                && asr::is_redux_model(&self.session.cfg.model)
+                && self.session.sending.is_none()
+                && self.session.partial.is_none()
+                && self.session.all_intervals_done()
+            {
+                self.return_session_worker();
+            }
             self.paste_notice = None;
             self.start_requested = false;
             self.recording_press = None;
@@ -1864,6 +1882,9 @@ impl App {
         if in_recognizing && self.session.stop_requested && self.session.all_intervals_done() {
             let text = self.session.joined_text();
             self.session.recorder = None;
+            if !text.is_empty() || asr::is_redux_model(&self.session.cfg.model) {
+                self.return_session_worker();
+            }
             if text.is_empty() {
                 self.dispatch(Event::AsrError {
                     message: "音声を認識できませんでした（結果が空です）".into(),
@@ -1882,13 +1903,6 @@ impl App {
                     "chars": text.chars().count(),
                 }),
             );
-            if let Some(worker) = self.session.worker.take() {
-                self.keep_worker(
-                    worker,
-                    WorkerKey::for_config(&self.session.cfg),
-                    Instant::now(),
-                );
-            }
             let has_api_key = self.session.cfg.has_api_key();
             self.dispatch(Event::AsrDone { text, has_api_key });
         }
@@ -3505,6 +3519,45 @@ mod flow_tests {
         launch_tx.send(()).unwrap();
         app.cancelled_startup_launch.take().unwrap().join().unwrap();
         assert!(app.kept_worker.is_none());
+    }
+
+    #[test]
+    fn cancelling_haas_only_keeps_a_worker_with_no_outstanding_audio() {
+        for busy in ["idle", "partial", "sending", "interval", "silence"] {
+            let mut app = test_app();
+            app.cfg.model = "model.safetensors".into();
+            app.cfg.keep_worker_minutes = 60;
+            app.session.cfg = app.cfg.clone();
+            let (_tx, rx) = channel();
+            app.session.worker = Some(asr::test_worker(rx, false));
+            app.set_state(State::Recording);
+            match busy {
+                "partial" => app.session.partial = Some(Partial { id: "p0".into() }),
+                "sending" => {
+                    app.session.sending = Some(Sending::new(true, "p0".into(), vec![0; 8].into()))
+                }
+                "interval" => assert!(app.session.open_interval(vec![0.3; 1600])),
+                "silence" => {
+                    app.session.stop_requested = true;
+                    app.set_state(State::Recognizing {
+                        raw_requested: false,
+                    });
+                }
+                _ => {}
+            }
+            if busy == "silence" {
+                app.tick_session();
+            } else {
+                app.dispatch(Event::Esc);
+            }
+            assert_eq!(app.state, State::Idle);
+            assert!(app.session.worker.is_none());
+            assert_eq!(
+                app.kept_worker.is_some(),
+                matches!(busy, "idle" | "silence")
+            );
+            assert!(app.pending_paste.is_none());
+        }
     }
 
     #[test]

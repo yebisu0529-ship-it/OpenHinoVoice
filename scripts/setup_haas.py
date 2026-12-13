@@ -8,7 +8,7 @@ import socket
 import sys
 
 HERE = Path(__file__).resolve().parent
-BINARIES = ("openhinovoice.exe", "haas_worker.py", "haas_turbo.py", "launch_haas.pyw")
+BINARIES = ("openhinovoice.exe", "haas_worker.py", "haas_fast_cpu.py", "haas_turbo.py", "launch_haas.pyw")
 DICTATION = """あなたは日本語音声入力のフィルターです。ユーザーの発話をできる限り原文のまま出力します。出力は本文だけです。
 可能な変更は以下の4つだけです。
 1. 「あのー」「えーと」と口ごもった部分を消す。

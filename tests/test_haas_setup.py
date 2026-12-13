@@ -49,7 +49,7 @@ class HaasSetup(unittest.TestCase):
             checks = dict(revision="abc", scope="full", status="passed", tests=dict(passed=1, failed=0))
             (root / "verification.json").write_text(json.dumps(checks))
             (root / "build.json").write_text(json.dumps(meta))
-            files = ("openhinovoice.exe", "haas_worker.py", "haas_turbo.py", "launch_haas.pyw")
+            files = ("openhinovoice.exe", "haas_worker.py", "haas_fast_cpu.py", "haas_turbo.py", "launch_haas.pyw")
             for name in files:
                 (root / name).write_bytes(b"fixture")
             digest = hashlib.sha256(b"fixture").hexdigest()

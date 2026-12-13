@@ -335,6 +335,18 @@ class HaasWorkerUnitTests(unittest.TestCase):
             self.assertEqual(haas_worker.load_backend(haas, torch, "model", "fast")[1], "fast")
             self.assertEqual(graph.Turbo.call_count, 2)
 
+    def test_incompatible_cpu_kernels_reload_fresh_reference_weights(self) -> None:
+        haas = mock.Mock()
+        original, fresh = object(), object()
+        haas.Haas.load.side_effect = [original, fresh]
+        fast = mock.Mock()
+        fast.optimize_cpu.side_effect = RuntimeError("unsupported operation")
+        with mock.patch.dict(sys.modules, {"haas_fast_cpu": fast}), mock.patch.object(sys, "stderr", io.StringIO()):
+            backend, name = haas_worker.load_backend(haas, mock.Mock(), "model", "fast")
+        fast.optimize_cpu.assert_called_once_with(original)
+        self.assertIs(backend, fresh)
+        self.assertEqual(name, "reference")
+
     def test_turbo_cancellation_suppresses_final_and_does_not_start_another_segment(self) -> None:
         cancelled = threading.Event()
         model = mock.Mock()

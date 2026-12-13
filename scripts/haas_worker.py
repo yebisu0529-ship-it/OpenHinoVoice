@@ -224,7 +224,12 @@ def load_backend(haas, torch, path: str, mode: str):
                 raise
             return model, "reference"
 
-        return optimize_cpu(model), "fast"
+        try:
+            return optimize_cpu(model), "fast"
+        except (RuntimeError, NotImplementedError, AttributeError) as exc:
+            print(f"CPU optimization failed ({type(exc).__name__}), reloading reference", file=sys.stderr)
+        del model
+        model = haas.Haas.load(path, device="cpu", dtype=dtype)
     return model, "reference"
 
 

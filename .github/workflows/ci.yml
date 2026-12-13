@@ -60,7 +60,7 @@ jobs:
         run: ./scripts/verify.ps1 -Mode Fast -OutputDir target/qa/ci/fast
       - name: Verify offline Haas profiles and worker protocol without model downloads
         run: |
-          python -I -X utf8 -m py_compile scripts/launch_haas.pyw scripts/haas_turbo.py scripts/bench_haas.py
+          python -I -X utf8 -m py_compile scripts/launch_haas.pyw scripts/haas_fast_cpu.py scripts/haas_turbo.py scripts/bench_haas.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -X utf8 -m unittest discover -s tests -p 'test_haas_*.py' -v
       - name: Verify the real Windows clipboard contract
@@ -112,7 +112,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $destination | Out-Null
           Copy-Item -LiteralPath target/release/openhinovoice.exe -Destination "$destination/openhinovoice.exe"
           Copy-Item -LiteralPath target/release/examples/overlay_preview.exe -Destination "$destination/overlay_preview.exe"
-          $workerFiles = @('haas_worker.py', 'haas_turbo.py', 'launch_haas.pyw')
+          $workerFiles = @('haas_worker.py', 'haas_fast_cpu.py', 'haas_turbo.py', 'launch_haas.pyw')
           foreach ($name in $workerFiles) {
             Copy-Item -LiteralPath "scripts/$name" -Destination "$destination/$name"
           }
