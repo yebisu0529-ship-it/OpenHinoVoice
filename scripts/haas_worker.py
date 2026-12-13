@@ -223,6 +223,13 @@ class HaasEngine:
         import haas
         import torch
 
+        # Pre-import scipy.signal on the main thread to avoid Windows DLL loader
+        # deadlocks when the first non-16kHz resample runs on the worker thread.
+        try:
+            from scipy.signal import resample_poly as _resample_poly  # noqa: F401
+        except ImportError:
+            pass
+
         torch.set_num_threads(threads)
         dtype_fn = getattr(haas, "inference_dtype", None)
         dtype = dtype_fn("cpu") if callable(dtype_fn) else torch.float32

@@ -545,7 +545,8 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             );
             std::thread::yield_now();
         }
-        if index == 1 {
+        let independent_copy = index == 1;
+        if independent_copy {
             paste::copy_text_to_clipboard("newer independent copy", target.top).unwrap();
         }
         wait_for(app, &key_rx, "clipboard transaction completion", |app| {
@@ -560,19 +561,19 @@ fn record_enter_pastes_once_and_restores_clipboard() {
         );
         assert_eq!(
             clipboard_text(owner.0),
-            if index == 0 {
-                seeded_clipboard.as_str()
-            } else {
+            if independent_copy {
                 "newer independent copy"
+            } else {
+                seeded_clipboard.as_str()
             }
         );
         println!(
             "core_e2e: cycle {} passed; actual EDIT text matched; clipboard {}",
             index + 1,
-            if index == 0 {
-                "restored"
-            } else {
+            if independent_copy {
                 "preserved newer copy"
+            } else {
+                "restored"
             }
         );
         app.copy_last_text();

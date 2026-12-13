@@ -58,8 +58,11 @@ jobs:
       - name: Verify ordinary regressions before the desktop checks
         id: fast
         run: ./scripts/verify.ps1 -Mode Fast -OutputDir target/qa/ci/fast
-      - name: Verify the offline Haas worker protocol without model downloads
-        run: python -I -X utf8 tests/test_haas_worker.py -v
+      - name: Verify offline Haas profiles and worker protocol without model downloads
+        run: |
+          python -I -X utf8 -m py_compile scripts/launch_haas.pyw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -X utf8 -m unittest discover -s tests -p 'test_haas_*.py' -v
       - name: Verify the real Windows clipboard contract
         id: clipboard
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

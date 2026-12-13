@@ -2614,7 +2614,11 @@ pub fn run() {
     if let Some(Ok(false)) = model_notice {
         overlay::show(Mode::Notice {
             tone: Tone::Warn,
-            text: "認識モデルが未取得です。オンラインのときに 1 回取得してください".into(),
+            text: if asr::is_redux_model(&app.cfg.model) {
+                "Haas Redux のモデルファイルが見つかりません".into()
+            } else {
+                "認識モデルが未取得です。オンラインのときに 1 回取得してください".into()
+            },
         });
         app.transient_until = Some(Instant::now() + Duration::from_secs(8));
     } else if let Some(Err(e)) = model_notice {

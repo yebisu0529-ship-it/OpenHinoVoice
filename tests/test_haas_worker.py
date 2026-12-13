@@ -329,6 +329,7 @@ class HaasWorkerUnitTests(unittest.TestCase):
                     return len(self)
 
             fake_torch = types.ModuleType("torch")
+            fake_torch.Tensor = FakeTensor
             fake_torch.float32 = "fake-fp32"
             fake_torch.set_num_threads = lambda n: thread_calls.append(n)
             fake_torch.as_tensor = lambda data, dtype=None: FakeTensor(list(data))

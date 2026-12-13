@@ -1496,7 +1496,11 @@ impl Settings {
             ui.end_row();
 
             ui.label("自動起動");
-            ui.checkbox(&mut self.startup, "Windows にサインインしたときに起動する");
+            if startup::portable() {
+                hint(ui, "Haas 版は専用ランチャーから起動します。");
+            } else {
+                ui.checkbox(&mut self.startup, "Windows にサインインしたときに起動する");
+            }
             ui.end_row();
         });
     }

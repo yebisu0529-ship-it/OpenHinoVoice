@@ -8,9 +8,13 @@ use windows::Win32::System::Registry::{
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const NAME: PCWSTR = w!("OpenHinoVoice");
 
+pub fn portable() -> bool {
+    std::env::var("OHV_PORTABLE").is_ok_and(|v| v == "1")
+}
+
 /// 旧名 JapanVoice で自動起動を登録していたら、新しい名前と今の exe に付け替える
 pub fn migrate_legacy() {
-    if crate::config::is_test_sandbox() {
+    if portable() || crate::config::is_test_sandbox() {
         return;
     }
     const OLD: PCWSTR = w!("JapanVoice");
@@ -24,7 +28,7 @@ pub fn migrate_legacy() {
 }
 
 pub fn is_enabled() -> bool {
-    if crate::config::is_test_sandbox() {
+    if portable() || crate::config::is_test_sandbox() {
         return false;
     }
     unsafe {
@@ -42,6 +46,9 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set_enabled(on: bool) -> Result<(), String> {
+    if portable() {
+        return Ok(());
+    }
     if crate::config::is_test_sandbox() {
         return if on {
             Err("検証用の設定画面では自動起動を登録できません".into())
