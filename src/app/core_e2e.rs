@@ -987,7 +987,29 @@ fn record_enter_pastes_once_and_restores_clipboard() {
             unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, WPARAM(0), LPARAM(0)) }
                 .unwrap();
         } else {
-            key_tx.send(hook::KeyEvent::Esc).unwrap();
+            app.sync_mirror();
+            hook::set_hotkey(Some(f24), true);
+            send_key_events(f24_vk, [false]);
+            let wait_key = |pressed| {
+                let until = Instant::now() + Duration::from_secs(2);
+                while hook::dedicated_key_held() != pressed {
+                    assert!(Instant::now() < until, "F24 input was not observed");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait_key(true);
+            let now = Instant::now();
+            app.pending_paste.as_mut().unwrap().deadline = now;
+            app.tick_output(now);
+            assert!(app.pending_paste.is_some());
+            assert!(app.paste_transaction.is_none());
+            assert_eq!(target.text(), expected);
+            key_press(0x1B);
+            send_key_events(f24_vk, [true]);
+            wait_key(false);
+            println!(
+                "core_e2e: F24 deferred an expired paste and accepted Escape before recording"
+            );
         }
         pump(app, &key_rx);
         assert_eq!(

@@ -62,6 +62,10 @@ impl HotkeyPress {
         matches!(self.vk(), VK_RIGHT_SHIFT | VK_CAPS_LOCK) || self.is_f24_hold()
     }
 
+    pub fn is_delayed_hold(self) -> bool {
+        self.is_solo_hold() || self.vk() == VK_RIGHT_ALT
+    }
+
     fn is_f24_hold(self) -> bool {
         self.settings as u32 == (VK_F24 | HOLD_TO_TALK)
     }
@@ -363,27 +367,41 @@ fn arm_modifier_hold(press: HotkeyPress, keys: &KeyStates) -> bool {
             };
             HOLD_MOUSE.set(Some(mouse));
         }
-        let timer = unsafe { SetTimer(None, 0, HOLD_MS, None) };
-        if timer == 0 {
-            clear_modifier_hold();
-            return false;
-        }
-        MODIFIER_HOLD.set(Some(ModifierHold::Waiting(press, timer)));
+        return schedule_hold(press, HOLD_MS) && chord;
     }
     chord
+}
+
+fn schedule_hold(press: HotkeyPress, delay: u32) -> bool {
+    let timer = unsafe { SetTimer(None, 0, delay, None) };
+    if timer == 0 {
+        clear_modifier_hold();
+        return false;
+    }
+    MODIFIER_HOLD.set(Some(ModifierHold::Waiting(press, timer)));
+    true
+}
+
+fn remaining_hold_ms(down_at: u32, now: u32) -> u32 {
+    HOLD_MS.saturating_sub(now.wrapping_sub(down_at))
 }
 
 fn start_modifier_hold(timer: usize, now: u32) {
     let Some(ModifierHold::Waiting(press, expected)) = MODIFIER_HOLD.get() else {
         return;
     };
-    if timer != expected || now.wrapping_sub(press.down_at) < HOLD_MS {
+    if timer != expected {
         return;
     }
     unsafe {
         let _ = KillTimer(None, timer);
     }
     MODIFIER_HOLD.set(None);
+    let remaining = remaining_hold_ms(press.down_at, now);
+    if remaining > 0 {
+        schedule_hold(press, remaining);
+        return;
+    }
     let expected_mods = match press.vk() {
         VK_CAPS_LOCK | VK_F24 => 0,
         VK_RIGHT_SHIFT => MOD_SHIFT,
@@ -404,13 +422,7 @@ fn start_modifier_hold(timer: usize, now: u32) {
     }
 }
 
-fn update_modifier_hold(vk: u32, is_down: bool, timestamp: u32, keys: &KeyStates) {
-    if let Some(ModifierHold::Waiting(press, timer)) = MODIFIER_HOLD.get() {
-        if press.is_f24_hold() && vk == VK_F24 && !is_down {
-            // A queued release can be delivered before the timer message.
-            start_modifier_hold(timer, timestamp);
-        }
-    }
+fn update_modifier_hold(vk: u32, is_down: bool, keys: &KeyStates) {
     match MODIFIER_HOLD.get() {
         Some(ModifierHold::Waiting(press, _)) => {
             if press.is_f24_hold() && vk == VK_ENTER {
@@ -428,7 +440,7 @@ fn update_modifier_hold(vk: u32, is_down: bool, timestamp: u32, keys: &KeyStates
                 return;
             }
             clear_modifier_hold();
-            if vk != VK_ESC || press.is_f24_hold() {
+            if vk != VK_ESC {
                 notify_key_event(KeyEvent::HotkeyInterrupted(press.id()));
             }
         }
@@ -444,12 +456,7 @@ fn update_modifier_hold(vk: u32, is_down: bool, timestamp: u32, keys: &KeyStates
             };
             if finished {
                 clear_modifier_hold();
-                let event = if press.is_f24_hold() && !press.is_current() {
-                    KeyEvent::HotkeyInterrupted(press.id())
-                } else {
-                    KeyEvent::HotkeyReleased(press)
-                };
-                notify_key_event(event);
+                notify_key_event(KeyEvent::HotkeyReleased(press));
             }
         }
         _ => {}
@@ -468,7 +475,7 @@ fn capture_hotkey(vk: u32, is_down: bool, timestamp: u32) -> bool {
                 _ => {}
             }
         }
-        update_modifier_hold(vk, is_down, timestamp, keys);
+        update_modifier_hold(vk, is_down, keys);
         if !is_down {
             let Some(HotkeyDown::Captured(press)) = key.take() else {
                 return false;
@@ -570,7 +577,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             if vk == VK_ESC {
                 let (swallow, send) =
                     capture_press(&ESC_HELD, &ESC_CAPTURED, is_down, f24_held || active);
-                if send && !f24_held {
+                if send && active {
                     if let Some(sender) = SENDER.get() {
                         let _ = sender.send(KeyEvent::Esc);
                     }
@@ -612,6 +619,34 @@ mod tests {
         }
         assert!(!interrupts_solo_hold(WM_MOUSEMOVE));
         assert!(!interrupts_solo_hold(WM_LBUTTONUP));
+    }
+
+    #[test]
+    fn early_hold_timer_waits_only_for_the_remaining_milliseconds() {
+        let down = u32::MAX - 100;
+        assert_eq!(remaining_hold_ms(down, 134), 15);
+        assert_eq!(remaining_hold_ms(down, 148), 1);
+        assert_eq!(remaining_hold_ms(down, 149), 0);
+        assert_eq!(remaining_hold_ms(down, 150), 0);
+    }
+
+    #[test]
+    fn f24_release_before_the_timer_cancels_the_wait() {
+        let press = HotkeyPress {
+            settings: u64::from(HOLD_TO_TALK | VK_F24),
+            ..HotkeyPress::fixture()
+        };
+        assert!(schedule_hold(press, HOLD_MS));
+        let Some(ModifierHold::Waiting(_, timer)) = MODIFIER_HOLD.get() else {
+            panic!("hold not armed");
+        };
+        start_modifier_hold(timer, HOLD_MS - 1);
+        assert!(matches!(
+            MODIFIER_HOLD.get(),
+            Some(ModifierHold::Waiting(..))
+        ));
+        HOTKEY_KEYS.with(|keys| update_modifier_hold(VK_F24, false, keys));
+        assert!(MODIFIER_HOLD.get().is_none());
     }
 
     #[test]

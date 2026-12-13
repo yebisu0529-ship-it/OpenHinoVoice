@@ -832,6 +832,12 @@ impl App {
     }
 
     fn release_recording_hotkey(&mut self, press: hook::HotkeyPress) {
+        if !press.is_current() {
+            if press.is_delayed_hold() {
+                self.finish_recording_hotkey(press.id(), Event::Esc);
+            }
+            return;
+        }
         if self
             .next_hold
             .as_ref()
@@ -840,9 +846,7 @@ impl App {
             self.drain_next_hold(true);
             return;
         }
-        if press.is_current() {
-            self.finish_recording_hotkey(press.id(), Event::Enter);
-        }
+        self.finish_recording_hotkey(press.id(), Event::Enter);
     }
 
     fn finish_recording_hotkey(&mut self, id: u64, event: Event) {
@@ -933,6 +937,13 @@ impl App {
         if cancelled {
             self.present_output(OutputFeedback::Cancelled);
         }
+    }
+
+    fn fail_before_audio(&mut self, message: String) {
+        if self.cfg.keep_worker_resident {
+            self.return_session_worker();
+        }
+        self.fail_session(message);
     }
 
     fn fail_session(&mut self, message: String) {
@@ -1035,7 +1046,7 @@ impl App {
                             self.session.paste_target = Some(target);
                         }
                         Err(e) => {
-                            self.fail_session(e);
+                            self.fail_before_audio(e);
                             return false;
                         }
                     }
@@ -1064,7 +1075,7 @@ impl App {
                     self.session.segmenter = segment::Segmenter::new(replay.sample_rate);
                 } else if let Some(next) = self.next_hold.take() {
                     if let Err(message) = next.attach(&mut self.session) {
-                        self.fail_session(message);
+                        self.fail_before_audio(message);
                         return false;
                     }
                 } else {
@@ -1082,7 +1093,7 @@ impl App {
                             self.session.skip_until = Instant::now() + exclusion;
                         }
                         Err(e) => {
-                            self.fail_session(e);
+                            self.fail_before_audio(e);
                             return false;
                         }
                     }
@@ -1389,11 +1400,10 @@ impl App {
         }
         if self.paste_transaction.is_none()
             && !self.capturing_next()
+            && !hook::dedicated_key_held()
             && self.pending_paste.as_ref().is_some_and(|pending| {
                 pending.deadline <= now
-                    || (self.recoveries.ready(pending.recovery_id)
-                        && !hook::dedicated_key_held()
-                        && paste::no_modifiers_pressed())
+                    || (self.recoveries.ready(pending.recovery_id) && paste::no_modifiers_pressed())
             })
         {
             let pending = self.pending_paste.take().unwrap();
@@ -1582,7 +1592,7 @@ impl App {
             self.transient_until,
             self.pending_paste
                 .as_ref()
-                .filter(|_| !self.capturing_next())
+                .filter(|_| !self.capturing_next() && !hook::dedicated_key_held())
                 .map(|p| p.deadline),
             self.paste_transaction.as_ref().map(|p| p.deadline()),
             self.quit_started
@@ -3617,6 +3627,25 @@ mod flow_tests {
         app.tick_idle_worker(later + Duration::from_secs(60));
         assert!(app.kept_worker.is_none());
         assert!(app.startup_worker.is_none());
+    }
+
+    #[test]
+    fn a_target_or_microphone_failure_before_audio_keeps_the_resident_worker() {
+        let mut app = test_app();
+        app.cfg.keep_worker_resident = true;
+        app.session.cfg = app.cfg.clone();
+        let (_tx, rx) = channel();
+        let worker = asr::test_worker(rx, false);
+        let pid = worker.process_id();
+        app.session.worker = Some(worker);
+        app.replay = Some(Box::default());
+        app.fail_before_audio("microphone unavailable".into());
+        assert!(matches!(app.state, State::Idle));
+        assert!(app.session.worker.is_none());
+        let kept = app.kept_worker.as_ref().unwrap();
+        assert_eq!(kept.worker.process_id(), pid);
+        assert!(kept.expires.is_none());
+        app.clear_idle_worker();
     }
 
     #[test]
